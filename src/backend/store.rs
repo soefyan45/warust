@@ -84,6 +84,26 @@ pub struct ChatMsg {
     pub deleted: bool,
     /// Its text or caption was edited after it was sent (#73).
     pub edited: bool,
+    /// The preview of the link in its text (#203). Record key `lnk`.
+    pub link: Option<LinkPreview>,
+}
+
+/// A link's title, description and picture, as a message carries it (#203).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkPreview {
+    /// The link as it is written in the text.
+    pub url: String,
+    pub title: String,
+    pub description: Option<String>,
+    /// The small picture, written to disk.
+    pub thumb: Option<PathBuf>,
+}
+
+impl LinkPreview {
+    fn parse(raw: &Value) -> Option<Self> {
+        let text = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_owned);
+        Some(Self { url: text("url")?, title: text("title").unwrap_or_default(), description: text("desc"), thumb: text("thumb").map(PathBuf::from) })
+    }
 }
 
 impl ChatMsg {
@@ -687,6 +707,7 @@ impl Book {
                     forwarded: record.get("fw").and_then(Value::as_bool).unwrap_or(false),
                     deleted: false,
                     edited: false,
+                    link: record.get("lnk").and_then(LinkPreview::parse),
                 };
                 let unread = record.get("unread").and_then(Value::as_bool).unwrap_or(false);
                 let read_early = self.read_early.remove(&message.id);
@@ -698,6 +719,9 @@ impl Book {
                     }
                     if existing.media.is_none() && !existing.deleted {
                         existing.media = message.media;
+                    }
+                    if existing.link.is_none() && !existing.deleted {
+                        existing.link = message.link;
                     }
                     return;
                 }
@@ -746,6 +770,10 @@ impl Book {
                                 (Some(_), Some((label, _))) if m.text.starts_with('[') => format!("{label}] {new}").trim_end().to_owned(),
                                 _ => new,
                             };
+                            // An edit that takes the link out takes its preview too.
+                            if m.link.as_ref().is_some_and(|l| !m.text.contains(&l.url)) {
+                                m.link = None;
+                            }
                             m.edited = true;
                             return;
                         }
@@ -760,6 +788,7 @@ impl Book {
                             m.deleted = true;
                             m.text.clear();
                             m.media = None;
+                            m.link = None;
                             m.quote = None;
                             m.mentions.clear();
                             m.mentions_me = false;
@@ -1040,6 +1069,14 @@ pub fn with_mentions(mut record: Value, mentions: &[String], mentions_me: bool) 
 pub fn with_forwarded(mut record: Value, forwarded: bool) -> Value {
     if let (true, Some(object)) = (forwarded, record.as_object_mut()) {
         object.insert("fw".to_owned(), true.into());
+    }
+    record
+}
+
+/// Adds the preview of its link (`lnk`, from `link::record`) to a msg record.
+pub fn with_link(mut record: Value, link: Option<Value>) -> Value {
+    if let (Some(link), Some(object)) = (link, record.as_object_mut()) {
+        object.insert("lnk".to_owned(), link);
     }
     record
 }

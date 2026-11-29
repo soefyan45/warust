@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::backend::store::PinLength;
-use crate::backend::{Book, Chat, ChatMsg, Command, Delivery, MAX_FILE_BYTES, Media, SessionView, Status, movie};
+use crate::backend::store::LinkPreview;
+use crate::backend::{Book, Chat, ChatMsg, Command, Delivery, MAX_FILE_BYTES, Media, SessionView, Status, link, movie};
 
 /// Profile pictures by JID, as the backend shares them.
 type Avatars = HashMap<String, Option<PathBuf>>;
@@ -1907,6 +1908,48 @@ fn paint_location(ui: &Ui, p: &Palette, rect: Rect, m: &ChatMsg, media: &Media, 
     }
 }
 
+/// Height of a link preview card in a bubble (#203); its picture is square.
+const LINK_CARD_H: f32 = 72.0;
+const LINK_CARD_W: f32 = 320.0;
+
+/// Where a link (from a bubble or its preview card) goes: a WhatsApp chat
+/// link asks about its number here (#193), anything else opens in the browser.
+fn open_link(url: &str) -> Option<MsgEvent> {
+    match crate::walink::parse(url) {
+        Some(chat_link) => Some(MsgEvent::Phone(chat_link.number)),
+        None => {
+            crate::platform::open_url(url);
+            None
+        }
+    }
+}
+
+/// A link's preview in its bubble (#203): the picture on the left, then the
+/// title, description and domain; a click opens the link.
+fn paint_link_card(ui: &Ui, p: &Palette, rect: Rect, m: &ChatMsg, link: &LinkPreview) -> Option<MsgEvent> {
+    let back = if own_look(m) { p.on_primary_muted.gamma_multiply(0.25) } else { p.panel };
+    let (fg, sub) = if own_look(m) { (p.on_primary, p.on_primary_muted) } else { (p.text, p.muted) };
+    ui.painter().rect_filled(rect, R_MD, back);
+    let mut left = rect.left() + 10.0;
+    if let Some((thumb, uri)) = link.thumb.as_deref().and_then(|t| widgets::picture_uri(ui.ctx(), t).map(|uri| (t, uri))) {
+        let square = Rect::from_min_size(rect.min, vec2(LINK_CARD_H, LINK_CARD_H));
+        let uv = widgets::picture_size(thumb).map_or(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), |px| cover_uv(px, square.size()));
+        let corners = egui::CornerRadius { nw: R_MD, sw: R_MD, ne: 0, se: 0 };
+        egui::Image::from_uri(uri).texture_options(widgets::SHRUNK).uv(uv).corner_radius(corners).fit_to_exact_size(square.size()).paint_at(ui, square);
+        left = square.right() + 10.0;
+    }
+    let line = |top: f32, height: f32| Rect::from_min_size(pos2(left, rect.top() + top), vec2(rect.right() - 10.0 - left, height));
+    let title = if link.title.is_empty() { link::domain(&link.url) } else { link.title.clone() };
+    widgets::paint_text(ui, line(8.0, 19.0), &title, fonts::ui(13.5, Weight::SemiBold), fg, Align::Min);
+    if let Some(description) = &link.description {
+        widgets::paint_text(ui, line(28.0, 17.0), description, fonts::ui(12.0, Weight::Regular), sub, Align::Min);
+    }
+    widgets::paint_text(ui, line(48.0, 16.0), &link::domain(&link.url), fonts::ui(11.5, Weight::Regular), sub, Align::Min);
+    let response = ui.interact(rect, ui.scope_id().with(("link_card", &m.id)), Sense::click());
+    let response = response.on_hover_text(&link.url).on_hover_cursor(CursorIcon::PointingHand);
+    if response.clicked() { open_link(&link.url) } else { None }
+}
+
 const VOICE_HEIGHT: f32 = 46.0;
 /// Bars in a voice bubble: the waveform's peaks in this many equal slices,
 /// so every bubble is as wide whatever its length.
@@ -3265,6 +3308,8 @@ fn messages(
     struct Bubble<'a> {
         m: &'a ChatMsg,
         media: Option<(&'a Media, MediaBox)>,
+        /// The link preview card (#203) and its size.
+        link: Option<(&'a LinkPreview, egui::Vec2)>,
         text: Option<std::sync::Arc<egui::Galley>>,
         /// Delivery mark after the time on our messages.
         tick: Option<(&'static str, Color32)>,
@@ -3352,14 +3397,16 @@ fn messages(
         });
         let text_size = text.as_ref().map(|t| t.size() + vec2(0.0, 4.0)).unwrap_or_default();
         let media_space = media_size.map(|s| s + vec2(0.0, 8.0)).unwrap_or_default();
+        let link = m.link.as_ref().filter(|_| !m.deleted && m.media.is_none()).map(|l| (l, vec2(wrap.min(LINK_CARD_W), LINK_CARD_H)));
+        let link_space = link.map(|(_, s)| s + vec2(0.0, 8.0)).unwrap_or_default();
         let quote_space = quote.as_ref().map(|g| g.size() + vec2(20.0, 18.0)).unwrap_or_default();
         let head_space = head.as_ref().map(|(g, ..)| g.size() + vec2(0.0, 4.0)).unwrap_or_default();
         let size = vec2(
-            text_size.x.max(meta.size().x + if tick.is_some() { 20.0 } else { 0.0 }).max(media_space.x).max(quote_space.x).max(head_space.x) + 28.0,
-            head_space.y + quote_space.y + media_space.y + text_size.y + meta.size().y + 20.0,
+            text_size.x.max(meta.size().x + if tick.is_some() { 20.0 } else { 0.0 }).max(media_space.x).max(link_space.x).max(quote_space.x).max(head_space.x) + 28.0,
+            head_space.y + quote_space.y + link_space.y + media_space.y + text_size.y + meta.size().y + 20.0,
         );
         let foot = if matches!(m.status, Delivery::Failed(_)) { FAILED_FOOT } else { 0.0 };
-        items.push(Item::Bubble(Bubble { m, media, text, tick, quote, meta, head, lead, size, foot }));
+        items.push(Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot }));
     }
     if let Some(label) = typing {
         let typing_word = tr("typing…", "mengetik…");
@@ -3455,7 +3502,7 @@ fn messages(
                         painter.galley(pos2(cx - w / 2.0, cy - galley.size().y / 2.0), galley, color);
                         y += DIVIDER;
                     }
-                    Item::Bubble(Bubble { m, media, text, tick, quote, meta, head, lead, size, foot }) => {
+                    Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot }) => {
                         y += lead;
                         // A failed message is drawn faded (Pego: 70%).
                         let failed = matches!(m.status, Delivery::Failed(_));
@@ -3550,6 +3597,16 @@ fn messages(
                             }
                             at.y += boxed.height() + 8.0;
                         }
+                        if let Some((link, card)) = link {
+                            let card_rect = Rect::from_min_size(at, vec2(size.x - 28.0, card.y));
+                            if veiled {
+                                painter.rect_filled(card_rect, R_MD, if own_look(m) { p.primary } else { p.raised });
+                                icons::paint(ui, Rect::from_center_size(card_rect.center(), vec2(22.0, 22.0)), "eye-off", 22.0, frost);
+                            } else if let Some(event) = paint_link_card(ui, p, card_rect, m, link) {
+                                clicked = Some(event);
+                            }
+                            at.y += card.y + 8.0;
+                        }
                         if let Some((media, shown)) = &media {
                             let media_size = shown.size();
                             let media_rect = Rect::from_min_size(at, media_size);
@@ -3580,11 +3637,11 @@ fn messages(
                                 label.ctx.set_cursor_icon(CursorIcon::PointingHand);
                                 if ui.input(|i| i.pointer.primary_clicked()) {
                                     match link {
-                                        // A wa.me or WhatsApp chat link asks about its number here (#193).
-                                        Link::Url(url) => match crate::walink::parse(&url) {
-                                            Some(chat_link) => clicked = Some(MsgEvent::Phone(chat_link.number)),
-                                            None => crate::platform::open_url(&url),
-                                        },
+                                        Link::Url(url) => {
+                                            if let Some(event) = open_link(&url) {
+                                                clicked = Some(event);
+                                            }
+                                        }
                                         Link::Phone(number) => clicked = Some(MsgEvent::Phone(number)),
                                     }
                                 }
@@ -3987,6 +4044,56 @@ fn link_at(ui: &Ui, text: &std::sync::Arc<egui::Galley>, at: egui::Pos2) -> Opti
         .find(|(range, _)| hit(range))
         .map(|(_, url)| Link::Url(url))
         .or_else(|| markup::phones(text.text()).into_iter().find(|(range, _)| hit(range)).map(|(_, number)| Link::Phone(number)))
+}
+
+/// The preview of the first link in the draft (#203), looked up while it is
+/// typed: what goes out with the message. × sends the link without it.
+fn link_draft_card(ui: &mut Ui, p: &Palette, text: &str) {
+    let Some(url) = link::first_link(text) else { return };
+    if link::is_dropped(url) {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let found = link::lookup(url, &crate::platform::data_dir().join("links"), move || ctx.request_repaint());
+    let preview = match found {
+        link::Lookup::Nothing => return,
+        link::Lookup::Loading => None,
+        link::Lookup::Ready(preview) => Some(preview),
+    };
+    let mut remove = false;
+    Frame::NONE
+        .fill(p.raised)
+        .corner_radius(R_MD)
+        .inner_margin(Margin { left: 8, right: 4, top: 6, bottom: 6 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let Some(preview) = &preview else {
+                    icons::show(ui, "loader-circle", 16.0, p.muted);
+                    ui.label(rich(&crate::trf!("Loading the preview of {}…", "Memuat pratinjau {}…", link::domain(url)), 12.0, Weight::Regular, p.muted));
+                    return;
+                };
+                if let Some(uri) = preview.thumb.as_deref().and_then(|t| widgets::picture_uri(ui.ctx(), t)) {
+                    ui.add(egui::Image::from_uri(uri).texture_options(widgets::SHRUNK).fit_to_exact_size(vec2(56.0, 56.0)).maintain_aspect_ratio(false).corner_radius(R_MD));
+                }
+                let words_w = (ui.available_width() - 34.0).max(80.0);
+                ui.vertical(|ui| {
+                    ui.set_width(words_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(rich(&preview.title, 13.0, Weight::SemiBold, p.text)).truncate());
+                    if let Some(description) = &preview.description {
+                        ui.add(egui::Label::new(rich(description, 12.0, Weight::Regular, p.text_2)).truncate());
+                    }
+                    ui.add(egui::Label::new(rich(&link::domain(url), 11.5, Weight::Regular, p.muted)).truncate());
+                });
+            });
+            let x = Rect::from_min_size(pos2(ui.min_rect().right() - 24.0, ui.min_rect().top()), vec2(24.0, 24.0));
+            remove = ui.put(x, |ui: &mut Ui| widgets::icon_button(ui, "x", 24.0, false)).on_hover_text(tr("Send without the preview", "Kirim tanpa pratinjau")).clicked();
+        });
+    if remove {
+        link::drop_preview(url);
+    }
+    ui.add_space(8.0);
 }
 
 /// The file waiting to be sent: icon, name, size and a remove button.
@@ -4653,6 +4760,9 @@ fn composer(
     if compact {
         // Phone (Pego m5/Chat): emoji, text and attachments in one pill, a round send button.
         sendable = attachment_chip(ui, p, &mut state.attachment);
+        if state.attachment.is_none() {
+            link_draft_card(ui, p, text);
+        }
         let hint = if state.attachment.is_some() { tr("Add a caption", "Tambahkan keterangan") } else { tr("Type a reply", "Ketik balasan") };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -4716,6 +4826,9 @@ fn composer(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             sendable = attachment_chip(ui, p, &mut state.attachment);
+            if state.attachment.is_none() {
+                link_draft_card(ui, p, text);
+            }
             let hint = if hovering {
                 tr("Drop the file here to attach it", "Lepas file di sini untuk melampirkan").to_owned()
             } else if state.attachment.is_some() {
@@ -6246,6 +6359,7 @@ mod photo_album_tests {
             forwarded: false,
             deleted,
             edited: false,
+            link: None,
         };
         let messages = vec![
             msg("a", Some(media("image", Some("/m/a.jpg"))), false),
@@ -6284,6 +6398,7 @@ mod quote_jump_tests {
             forwarded: false,
             deleted: false,
             edited: false,
+            link: None,
         };
         let chat = Chat { jid: "628111@s.whatsapp.net".to_owned(), unread: 0, messages: vec![msg("A1"), msg("A2"), msg("A3")], done_at: None, archived: false, pins: Vec::new(), muted_until: None, pinned_at: None };
         let mut book = Book::default();
