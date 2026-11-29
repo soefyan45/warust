@@ -21,6 +21,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 
+use super::link;
 use super::media;
 use crate::i18n::tr;
 use super::registry::Registry;
@@ -505,6 +506,11 @@ impl Running {
         if let Body::Mention { mentions, .. } | Body::Reply { mentions, .. } = &body {
             record = store::with_mentions(record, mentions, false);
         }
+        // The link preview its composer card showed (#203); the send worker
+        // reads it back from the record, so a retry sends it too.
+        if let Body::Text(text) | Body::Mention { text, .. } | Body::Reply { text, .. } = &body {
+            record = store::with_link(record, link::for_sending(text).as_ref().map(link::record));
+        }
         if let Body::StatusReply { status, .. } = &body {
             let text = if status.media.is_some() && status.caption().is_empty() { status.text.clone() } else { status.caption() };
             record = store::with_quote(record, &store::Quote { id: status.id.clone(), text, status: true });
@@ -533,6 +539,12 @@ impl Running {
         state.update(id, |v| v.queue += 1);
         let _ = self.queue.send(Outgoing { local_id: msg_id.to_owned(), chat, body });
     }
+}
+
+/// The link preview recorded with a queued message (#203).
+fn queued_link(state: &Updater, id: &str, local_id: &str) -> Option<store::LinkPreview> {
+    let book = state.book(id)?;
+    book.chats.iter().flat_map(|c| &c.messages).find(|m| m.id == local_id)?.link.clone()
 }
 
 fn unix_nanos() -> u128 {
@@ -1158,6 +1170,7 @@ fn on_message(
     let record = store::with_mentions(record, &mentions, mentioned);
     let record = store::with_forwarded(record, ctx.message.is_forwarded());
     let record = with_quote_of(record, &ctx.message);
+    let record = store::with_link(record, link::describe(&ctx.message, &media::dir(&state.data_dir, id), &msg_id));
     records.push(store::with_media(record, media));
     state.record(id, chats, &records);
     let sender = source.sender.to_string();
@@ -1506,6 +1519,7 @@ fn history_records(compressed: &[u8], media_dir: &Path, own: &[String], now: i64
             let mentions = mentions_of(message);
             let record = store::with_mentions(record, &mentions, history_mentions_me(chat.ends_with("@g.us"), from_me, &mentions, own, ts, now));
             let record = store::with_media(record, media::describe(message, media_dir, msg_id));
+            let record = store::with_link(record, link::describe(message, media_dir, msg_id));
             let record = store::with_forwarded(record, message.is_forwarded());
             let record = with_quote_of(record, message);
             let (background, color) = status_colors(message);
@@ -1566,13 +1580,19 @@ async fn send_worker(
                     log::warn!("session {id}: file not sent: {e}");
                     Err(e)
                 }
-                Ok(prepared) => match client.send_message(&jid, prepared).await {
-                    Ok(result) => Ok(result.message_id.to_string()),
-                    Err(e) => {
-                        log::warn!("session {id}: send failed: {e}");
-                        Err(e.to_string())
+                Ok(mut prepared) => {
+                    // Its link preview, as recorded when it was queued (#203).
+                    if let Some(preview) = queued_link(&state, &id, &message.local_id) {
+                        link::apply(&mut prepared, &preview);
                     }
-                },
+                    match client.send_message(&jid, prepared).await {
+                        Ok(result) => Ok(result.message_id.to_string()),
+                        Err(e) => {
+                            log::warn!("session {id}: send failed: {e}");
+                            Err(e.to_string())
+                        }
+                    }
+                }
             },
         };
         let records = match &outcome {
