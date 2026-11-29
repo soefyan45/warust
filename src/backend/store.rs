@@ -380,6 +380,9 @@ pub struct Book {
     pub contacts_synced: bool,
     /// Messages deleted for me: history repeating them does not bring them back.
     hidden: HashSet<String>,
+    /// Messages read on the phone before they reached warust (#8): a
+    /// `readto` for them came first, so it waits for them here.
+    read_early: HashSet<String>,
 }
 
 impl Book {
@@ -686,6 +689,7 @@ impl Book {
                     edited: false,
                 };
                 let unread = record.get("unread").and_then(Value::as_bool).unwrap_or(false);
+                let read_early = self.read_early.remove(&message.id);
                 let chat = self.chat_mut(&jid);
                 if let Some(existing) = chat.messages.iter_mut().find(|m| m.id == message.id) {
                     // History may repeat a message we already have.
@@ -702,6 +706,10 @@ impl Book {
                 }
                 let at = chat.messages.partition_point(|m| m.ts <= message.ts);
                 chat.messages.insert(at, message);
+                // Read on the phone already: only what came after it is unread.
+                if read_early {
+                    chat.unread = chat.unread.min(chat.messages[at + 1..].iter().filter(|m| !m.from_me).count() as u32);
+                }
             }
             Some("status") => {
                 if let (Some(id), Some(code)) = (text("id"), text("s")) {
@@ -899,11 +907,15 @@ impl Book {
                 let ids: Vec<&str> = record.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 if let Some(chat) = text("chat") {
                     let jid = self.normalize(&chat);
-                    if let Some(c) = self.chats.iter_mut().find(|c| c.jid == jid) {
-                        if let Some(at) = c.messages.iter().rposition(|m| ids.contains(&m.id.as_str())) {
-                            let after = c.messages[at + 1..].iter().filter(|m| !m.from_me).count() as u32;
-                            c.unread = c.unread.min(after);
-                        }
+                    let found = self.chats.iter_mut().find(|c| c.jid == jid).and_then(|c| {
+                        let at = c.messages.iter().rposition(|m| ids.contains(&m.id.as_str()))?;
+                        let after = c.messages[at + 1..].iter().filter(|m| !m.from_me).count() as u32;
+                        c.unread = c.unread.min(after);
+                        Some(())
+                    });
+                    // None of them here yet (#8): they count as read once they come.
+                    if found.is_none() {
+                        self.read_early.extend(ids.iter().map(|id| (*id).to_owned()));
                     }
                 }
             }
@@ -1284,6 +1296,21 @@ mod tests {
         // A contact saved on the phone still wins; a low level is no badge.
         let b = reopen(&[biz_record(jid, "Biznet", Some("low")), name_record(jid, "ISP kantor")]);
         assert_eq!((b.name_of(jid), b.official(jid)), (Some("ISP kantor"), false));
+    }
+
+    #[test]
+    fn a_read_from_the_phone_before_its_message_still_counts() {
+        let (lid, pn) = ("138104757317672@lid", "628230000002@s.whatsapp.net");
+        let incoming = |id: &str, ts: i64| msg_record(lid, id, false, lid, "x", ts, &Delivery::Received, true);
+        // The phone's read comes first, on reconnect, then the messages.
+        let b = reopen(&[lid_record(lid, pn), read_to_record(lid, &["b".to_owned()]), incoming("a", 1), incoming("b", 2)]);
+        assert_eq!(b.chats[0].unread, 0, "read up to b on the phone");
+        // A message after the one read stays unread.
+        let b = reopen(&[read_to_record(lid, &["a".to_owned()]), incoming("a", 1), incoming("b", 2)]);
+        assert_eq!(b.chats[0].unread, 1);
+        // The usual order still works.
+        let b = reopen(&[incoming("a", 1), incoming("b", 2), read_to_record(lid, &["a".to_owned()])]);
+        assert_eq!(b.chats[0].unread, 1);
     }
 
     #[test]
