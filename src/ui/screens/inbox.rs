@@ -400,6 +400,7 @@ pub fn show(
         .show(ui, |ui| {
             let to = super::chat_title(&book, chat);
             let (id, jid) = (session.id.clone(), chat.jid.clone());
+            peek_bar(ui, &p, state, &id, &jid, &mut commands);
             reply_bar(ui, &p, state, &id, &jid);
             match composer(ui, &p, state, &to, &jid, session, &book, several, false) {
                 Some(Outgoing::Text(text, mentions)) => commands.push(text_command(state, id, jid, text, mentions)),
@@ -452,6 +453,7 @@ pub fn show(
                 let mut over = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
                 let to = super::chat_title(&book, chat);
                 let (id, jid) = (session.id.clone(), chat.jid.clone());
+                peek_bar(&mut over, &p, state, &id, &jid, &mut commands);
                 reply_bar(&mut over, &p, state, &id, &jid);
                 match composer(&mut over, &p, state, &to, &jid, session, &book, several, false) {
                     Some(Outgoing::Text(text, mentions)) => commands.push(text_command(state, id, jid, text, mentions)),
@@ -1019,7 +1021,7 @@ fn chat_list(
                     let title = super::chat_title(&s.book, chat);
                     let via_number = via(chat).then_some(*s);
                     let row = chat_row(ui, p, &s.book, rect, &title, chat, picture, selected, &s.id, via_number, aside(state, &s.id, &s.book, chat).as_ref());
-                    chat_menu(&row, s, chat, &mut commands);
+                    chat_menu(&row, state, s, chat, &mut commands);
                     if row.clicked() {
                         open_chat(state, &s.id, &chat.jid, Some(chat));
                         if chat.unread > 0 {
@@ -1089,6 +1091,8 @@ fn lines_for<'a>(state: &State, scoped: &[&'a SessionView], tab: usize, grouped:
 /// `Seen` clears the count. Re-opening the chat already open keeps the anchor.
 /// Either way the text box takes the keyboard.
 pub fn open_chat(state: &mut State, session: &str, jid: &str, chat: Option<&Chat>) {
+    // Opening a chat the usual way ends a peek (#205).
+    state.peek = None;
     let already = state.inbox_session.as_deref() == Some(session) && state.chat_selected.as_deref() == Some(jid);
     state.inbox_session = Some(session.to_owned());
     state.chat_selected = Some(jid.to_owned());
@@ -1113,11 +1117,15 @@ pub fn open_chat(state: &mut State, session: &str, jid: &str, chat: Option<&Chat
     });
 }
 
-/// Right-click menu of a chat row (wide and phone lists): read state and archive.
-fn chat_menu(row: &egui::Response, session: &SessionView, chat: &Chat, commands: &mut Vec<Command>) {
+/// Right-click menu of a chat row (wide and phone lists): peek, read state
+/// and archive.
+fn chat_menu(row: &egui::Response, state: &mut State, session: &SessionView, chat: &Chat, commands: &mut Vec<Command>) {
     row.context_menu(|ui| {
         ui.set_min_width(180.0);
         let (id, jid) = (session.id.clone(), chat.jid.clone());
+        if ui.button(tr("See without marking as read", "Lihat tanpa tandai dibaca")).clicked() {
+            peek_chat(state, &id, &jid, Some(chat));
+        }
         if chat.unread > 0 {
             if ui.button(tr("Mark as read", "Tandai sudah dibaca")).clicked() {
                 commands.push(Command::Seen { id: id.clone(), chat: jid.clone() });
@@ -1130,6 +1138,42 @@ fn chat_menu(row: &egui::Response, session: &SessionView, chat: &Chat, commands:
             commands.push(Command::Archive { id, chat: jid, archived: !chat.archived });
         }
     });
+}
+
+/// Opens a chat without marking it read: its unread count and the sender's
+/// ticks stay as they are until the chat is opened normally (#205).
+fn peek_chat(state: &mut State, session: &str, jid: &str, chat: Option<&Chat>) {
+    open_chat(state, session, jid, chat);
+    state.peek = Some((session.to_owned(), jid.to_owned()));
+}
+
+/// Over the composer of a peeked chat: it is not marked as read, with a
+/// button that does (#205).
+fn peek_bar(ui: &mut Ui, p: &Palette, state: &mut State, session: &str, chat: &str, commands: &mut Vec<Command>) {
+    if state.peek.as_ref().is_none_or(|(s, c)| s != session || c != chat) {
+        return;
+    }
+    let mut read = false;
+    Frame::NONE
+        .fill(p.raised)
+        .corner_radius(R_MD)
+        .inner_margin(Margin { left: 10, right: 4, top: 4, bottom: 4 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                icons::show(ui, "eye-off", 16.0, p.text_2);
+                ui.add(egui::Label::new(rich(tr("Not marked as read", "Belum ditandai dibaca"), 13.0, Weight::Regular, p.text_2)).truncate());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    read = ui.button(tr("Mark as read", "Tandai sudah dibaca")).clicked();
+                });
+            });
+        });
+    ui.add_space(6.0);
+    if read {
+        state.peek = None;
+        commands.push(Command::Seen { id: session.to_owned(), chat: chat.to_owned() });
+    }
 }
 
 /// "Unmute", or "Mute notifications" for 8 hours, a week or always, as on
@@ -5542,7 +5586,7 @@ fn compact_list(ui: &mut Ui, state: &mut State, sessions: &[SessionView], avatar
                         let picture = avatars.get(&chat.jid).and_then(|p| p.as_deref());
                         let title = super::chat_title(&s.book, chat);
                         let row = compact_row(ui, &p, &s.book, rect, &title, chat, picture, &s.id, via.then_some(*s), aside(state, &s.id, &s.book, chat).as_ref());
-                        chat_menu(&row, s, chat, &mut commands);
+                        chat_menu(&row, state, s, chat, &mut commands);
                         if row.clicked() {
                             open_chat(state, &s.id, &chat.jid, Some(chat));
                             if chat.unread > 0 {
@@ -5842,6 +5886,7 @@ fn compact_chat(
                 }
             }
             let (id, jid) = (session.id.clone(), chat.jid.clone());
+            peek_bar(ui, &p, state, &id, &jid, &mut commands);
             reply_bar(ui, &p, state, &id, &jid);
             match composer(ui, &p, state, &title, &jid, session, book, several, true) {
                 Some(Outgoing::Text(text, mentions)) => commands.push(text_command(state, id, jid, text, mentions)),
@@ -6128,6 +6173,22 @@ mod location_tests {
 #[cfg(test)]
 mod open_chat_tests {
     use super::*;
+
+    #[test]
+    fn a_peek_lasts_until_the_chat_is_opened_normally() {
+        let mut state = State::default();
+        let jid = "628111@s.whatsapp.net";
+        peek_chat(&mut state, "s1", jid, None);
+        assert_eq!(state.peek, Some(("s1".to_owned(), jid.to_owned())));
+        assert_eq!(state.chat_selected.as_deref(), Some(jid));
+        // A row click on the same chat reads it.
+        open_chat(&mut state, "s1", jid, None);
+        assert_eq!(state.peek, None);
+        // Opening another chat ends the peek too.
+        peek_chat(&mut state, "s1", jid, None);
+        open_chat(&mut state, "s1", "628222@s.whatsapp.net", None);
+        assert_eq!(state.peek, None);
+    }
 
     #[test]
     fn opening_a_chat_asks_for_the_text_box() {
