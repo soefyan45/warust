@@ -294,6 +294,9 @@ pub struct State {
     pub status_filter: usize,
     /// A screen asked to open this chat (session id, JID) in the Inbox.
     pub open_chat_requested: Option<(String, String)>,
+    /// The chat (session id, JID) opened with "See without marking as read":
+    /// no `Seen` goes out for it until it is opened normally (#205).
+    pub peek: Option<(String, String)>,
     /// Unread messages of the chat that was just opened, captured before `Seen` clears them.
     pub unread_anchor: Option<UnreadAnchor>,
 }
@@ -2182,7 +2185,8 @@ impl eframe::App for App {
         };
         // A message that arrives in the chat in front of the user is read.
         // Behind the lock cover nothing is in front of them.
-        let read = viewing.as_ref().filter(|_| !self.lock.locked);
+        // Neither is a chat being peeked at (#205).
+        let read = viewing.as_ref().filter(|_| !self.lock.locked).filter(|v| self.state.peek.as_ref() != Some(*v));
         let open = read.and_then(|(session, jid)| self.sessions.iter().find(|s| &s.id == session)?.book.chats.iter().find(|c| &c.jid == jid));
         let newest = open.and_then(|c| c.messages.iter().rev().find(|m| !m.from_me)).map(|m| m.id.as_str());
         if self.seen.check(read.filter(|_| open.is_some()), newest, open.map_or(0, |c| c.unread))
