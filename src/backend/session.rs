@@ -49,6 +49,8 @@ struct Outgoing {
     local_id: String,
     chat: String,
     body: Body,
+    /// Sent the way a person would (#208): online, reading, typing first.
+    human: bool,
 }
 
 /// What one queued message carries.
@@ -251,6 +253,7 @@ impl Running {
         };
         let (client, id) = (self.client.clone(), id.to_owned());
         tokio::spawn(async move {
+            let jid = chatstate_jid(&client, &jid).await;
             let sent = if typing { client.chatstate().send_composing(&jid).await } else { client.chatstate().send_paused(&jid).await };
             if let Err(e) = sent {
                 log::debug!("session {id}: typing indicator not sent: {e}");
@@ -266,6 +269,7 @@ impl Running {
         };
         let (client, id) = (self.client.clone(), id.to_owned());
         tokio::spawn(async move {
+            let jid = chatstate_jid(&client, &jid).await;
             let sent = if on { client.chatstate().send_recording(&jid).await } else { client.chatstate().send_paused(&jid).await };
             if let Err(e) = sent {
                 log::debug!("session {id}: recording indicator not sent: {e}");
@@ -433,7 +437,7 @@ impl Running {
     /// anti-ban gap. The chat store only changes once WhatsApp accepted it.
     pub fn pin(&self, target: PinTarget, length: Option<store::PinLength>) {
         let chat = target.chat.clone();
-        let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::Pin { target, length } });
+        let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::Pin { target, length }, human: false });
     }
 
     /// Deletes a message. For me it leaves this chat at once and the phone
@@ -449,14 +453,14 @@ impl Running {
             }
         }
         let chat = target.chat.clone();
-        let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::Delete { target, everyone } });
+        let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::Delete { target, everyone }, human: false });
     }
 
     /// Queues a new text for one of our own messages; the bubble changes once
     /// WhatsApp took the edit.
     pub fn edit(&self, target: PinTarget, text: String) {
         let chat = target.chat.clone();
-        let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::Edit { target, text } });
+        let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::Edit { target, text }, human: false });
     }
 
     /// The WhatsApp client, for calls placed from a chat.
@@ -470,11 +474,13 @@ impl Running {
 
     /// Shows the message as queued right away; the send worker sends it later.
     pub fn enqueue(&self, id: &str, chat: String, body: Body, state: &Updater, store: &Mutex<Store>) {
-        self.enqueue_as(id, chat, body, format!("local-{}", unix_nanos()), state, store);
+        self.enqueue_as(id, chat, body, format!("local-{}", unix_nanos()), false, state, store);
     }
 
-    /// Like `enqueue`, under an id the caller already handed out (the REST API).
-    pub fn enqueue_as(&self, id: &str, chat: String, body: Body, local_id: String, state: &Updater, store: &Mutex<Store>) {
+    /// Like `enqueue`, under an id the caller already handed out (the REST
+    /// API); `human` sends it the way a person would (#208).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_as(&self, id: &str, chat: String, body: Body, local_id: String, human: bool, state: &Updater, store: &Mutex<Store>) {
         if matches!(body, Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. }) {
             return log::warn!("session {id}: pins, deletes and edits go through `pin`, `delete` and `edit`, not the message queue");
         }
@@ -520,7 +526,7 @@ impl Running {
         }
         state.record(id, store, &[record]);
         state.update(id, |v| v.queue += 1);
-        let _ = self.queue.send(Outgoing { local_id, chat, body });
+        let _ = self.queue.send(Outgoing { local_id, chat, body, human });
     }
 
     /// Puts a message that failed back in the send queue, under its own id,
@@ -537,7 +543,7 @@ impl Running {
         };
         state.record(id, store, &[store::status_record(msg_id, &Delivery::Queued)]);
         state.update(id, |v| v.queue += 1);
-        let _ = self.queue.send(Outgoing { local_id: msg_id.to_owned(), chat, body });
+        let _ = self.queue.send(Outgoing { local_id: msg_id.to_owned(), chat, body, human: false });
     }
 }
 
@@ -575,7 +581,7 @@ fn restore_queue(id: &str, queue: &UnboundedSender<Outgoing>, state: &Updater, s
             } else {
                 match queued_body(&book, m) {
                     Some(body) => {
-                        pending.push((m.ts, Outgoing { local_id: m.id.clone(), chat: chat.jid.clone(), body }));
+                        pending.push((m.ts, Outgoing { local_id: m.id.clone(), chat: chat.jid.clone(), body, human: false }));
                         None
                     }
                     None => Some(tr("Cannot be resent: the file or the original status is gone", "Tidak bisa dikirim ulang: file atau status aslinya sudah tidak ada")),
@@ -1544,7 +1550,24 @@ async fn send_worker(
     mut outgoing: UnboundedReceiver<Outgoing>,
 ) {
     let mut last: Option<Instant> = None;
-    while let Some(message) = outgoing.recv().await {
+    // Online since a human-like send, until this quiet deadline (#208).
+    let mut online_until: Option<Instant> = None;
+    loop {
+        let message = match online_until {
+            None => outgoing.recv().await,
+            Some(at) => tokio::select! {
+                message = outgoing.recv() => message,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
+                    online_until = None;
+                    // A warust window in front keeps the number online.
+                    if !state.online_wanted() && let Err(e) = client.presence().set_unavailable().await {
+                        log::debug!("session {id}: presence not sent: {e}");
+                    }
+                    continue;
+                }
+            },
+        };
+        let Some(message) = message else { break };
         // Anti-ban pacing: a minimum gap per number plus random jitter,
         // both from the settings.
         if let Some(last) = last {
@@ -1573,6 +1596,13 @@ async fn send_worker(
             }
             other => other,
         };
+        if message.human
+            && state.settings().sending.human
+            && let Ok(jid) = message.chat.parse::<Jid>()
+            && act_human(&id, &client, &state, &jid, &message.chat, &message.body, online_until.is_some()).await
+        {
+            online_until = Some(Instant::now() + Duration::from_secs(pick(ONLINE_AFTER_SECS.0, ONLINE_AFTER_SECS.1)));
+        }
         let outcome: Result<String, String> = match message.chat.parse::<Jid>() {
             Err(e) => Err(crate::trf!("Invalid JID: {e:?}", "JID tidak valid: {e:?}")),
             Ok(jid) => match prepare(&client, &jid, message.body).await {
@@ -1619,6 +1649,171 @@ async fn send_worker(
         }));
         state.update(&id, |v| v.queue = v.queue.saturating_sub(1));
         last = Some(Instant::now());
+    }
+}
+
+/// Typing speed in tenths of a character per second, picked per message.
+const TYPING_SPEED: (u64, u64) = (30, 60);
+/// Typing never shows shorter or longer than this (ms); WhatsApp drops the
+/// dots after about 25 seconds without a new one.
+const TYPING_MS: (u64, u64) = (1_500, 25_000);
+/// "Typing" is sent again this often while it lasts.
+const COMPOSE_REFRESH: Duration = Duration::from_secs(10);
+/// A text longer than this gets a short pause halfway, as people do.
+const LONG_TEXT: usize = 80;
+/// How long a number stays online after a human-like send (s).
+const ONLINE_AFTER_SECS: (u64, u64) = (30, 90);
+
+/// A random number in `lo..=hi`, from the OS's random source.
+fn pick(lo: u64, hi: u64) -> u64 {
+    if hi <= lo {
+        return lo;
+    }
+    let random = getrandom::u64().unwrap_or_else(|_| unix_nanos() as u64);
+    lo + random % (hi - lo + 1)
+}
+
+async fn wait_ms(lo: u64, hi: u64) {
+    tokio::time::sleep(Duration::from_millis(pick(lo, hi))).await;
+}
+
+/// What a person types for this message: a text, a caption, a status
+/// comment. `None` for what is picked rather than typed (a file without a
+/// caption, a sticker, a contact, a forward).
+fn typed_text(body: &Body) -> Option<&str> {
+    match body {
+        Body::Text(text) | Body::Mention { text, .. } | Body::Reply { text, .. } | Body::StatusReply { text, .. } => Some(text),
+        Body::File { caption, .. } if !caption.trim().is_empty() => Some(caption),
+        _ => None,
+    }
+}
+
+/// How long typing `chars` characters takes at `speed` tenths of a
+/// character per second.
+fn typing_time(chars: usize, speed: u64) -> Duration {
+    let ms = chars as u64 * 10_000 / speed.max(1);
+    Duration::from_millis(ms.clamp(TYPING_MS.0, TYPING_MS.1))
+}
+
+/// How long reading an incoming text of `chars` characters takes.
+fn reading_time(chars: usize) -> Duration {
+    Duration::from_millis((800 + chars as u64 * 40).min(4_000))
+}
+
+/// Where "typing" goes for `jid`: a contact's LID when it is known, since
+/// chats on WhatsApp are LID-addressed now and a phone may drop the
+/// indicator sent to the number (#208); else `jid` itself.
+async fn chatstate_jid(client: &Client, jid: &Jid) -> Jid {
+    if !jid.server.is_pn_family() {
+        return jid.clone();
+    }
+    match client.get_lid_pn_entry(jid).await {
+        Ok(Some(entry)) => format!("{}@lid", entry.lid).parse::<Jid>().unwrap_or_else(|_| jid.clone()),
+        _ => jid.clone(),
+    }
+}
+
+/// Shows "typing" in `jid` for `length`, sent again every `COMPOSE_REFRESH`.
+async fn compose(client: &Client, jid: &Jid, length: Duration, show: bool) {
+    let mut left = length;
+    while !left.is_zero() {
+        if show && let Err(e) = client.chatstate().send_composing(jid).await {
+            log::debug!("typing indicator not sent: {e}");
+        }
+        let step = left.min(COMPOSE_REFRESH);
+        tokio::time::sleep(step).await;
+        left -= step;
+    }
+}
+
+/// Before a message from the API goes out (#208): come online, read what
+/// came in, type it (or pick the file), stop typing. Every step is best
+/// effort. `online` says a human-like send already brought the number
+/// online; returns whether it is online that way now.
+async fn act_human(id: &str, client: &Client, state: &Updater, jid: &Jid, chat: &str, body: &Body, online: bool) -> bool {
+    let settings = state.settings();
+    // Online only when the number shares it, as a person's phone would.
+    // A warust window in front already keeps it online.
+    let online = if online || state.online_wanted() || !settings.share_online {
+        online
+    } else {
+        if let Err(e) = client.presence().set_available().await {
+            log::debug!("session {id}: presence not sent: {e}");
+        }
+        wait_ms(600, 1_500).await;
+        true
+    };
+    // Read the unread messages first, as a person opening the chat does.
+    let unread = state.book(id).and_then(|book| {
+        let c = book.chats.iter().find(|c| c.jid == chat).filter(|c| c.unread > 0)?;
+        Some(c.messages.iter().rev().find(|m| !m.from_me).map_or(0, |m| m.text.chars().count()))
+    });
+    if let Some(chars) = unread {
+        state.send(super::Command::Seen { id: id.to_owned(), chat: chat.to_owned() });
+        tokio::time::sleep(reading_time(chars)).await;
+        wait_ms(0, 800).await;
+    }
+    let Some(text) = typed_text(body) else {
+        // Picking the file or the contact.
+        wait_ms(1_000, 3_000).await;
+        return online;
+    };
+    let jid = &chatstate_jid(client, jid).await;
+    let chars = text.chars().count();
+    let total = typing_time(chars, pick(TYPING_SPEED.0, TYPING_SPEED.1));
+    if chars > LONG_TEXT {
+        let first = total * pick(35, 65) as u32 / 100;
+        compose(client, jid, first, settings.typing).await;
+        if settings.typing && let Err(e) = client.chatstate().send_paused(jid).await {
+            log::debug!("session {id}: typing indicator not sent: {e}");
+        }
+        wait_ms(1_000, 2_000).await;
+        compose(client, jid, total - first, settings.typing).await;
+    } else {
+        compose(client, jid, total, settings.typing).await;
+    }
+    if settings.typing && let Err(e) = client.chatstate().send_paused(jid).await {
+        log::debug!("session {id}: typing indicator not sent: {e}");
+    }
+    online
+}
+
+#[cfg(test)]
+mod human_tests {
+    use super::*;
+
+    #[test]
+    fn typing_takes_longer_for_longer_text_within_bounds() {
+        // 20 characters at 4 per second: 5 seconds.
+        assert_eq!(typing_time(20, 40), Duration::from_secs(5));
+        assert_eq!(typing_time(1, 60), Duration::from_millis(TYPING_MS.0));
+        assert_eq!(typing_time(5_000, 30), Duration::from_millis(TYPING_MS.1));
+        assert!(typing_time(100, 60) < typing_time(100, 30));
+    }
+
+    #[test]
+    fn reading_is_short_and_capped() {
+        assert_eq!(reading_time(0), Duration::from_millis(800));
+        assert_eq!(reading_time(10_000), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn only_written_words_are_typed() {
+        assert_eq!(typed_text(&Body::Text("halo".into())), Some("halo"));
+        let photo = |caption: &str| Body::File { path: PathBuf::from("a.jpg"), caption: caption.to_owned() };
+        assert_eq!(typed_text(&photo("lihat ini")), Some("lihat ini"));
+        assert_eq!(typed_text(&photo("  ")), None);
+        assert_eq!(typed_text(&Body::Sticker(PathBuf::from("s.webp"))), None);
+        assert_eq!(typed_text(&Body::Forward("teruskan".into())), None);
+    }
+
+    #[test]
+    fn picks_stay_in_range() {
+        for _ in 0..200 {
+            assert!((30..=60).contains(&pick(30, 60)));
+        }
+        assert_eq!(pick(5, 5), 5);
+        assert_eq!(pick(9, 3), 9);
     }
 }
 

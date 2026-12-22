@@ -139,6 +139,7 @@ curl -X POST http://127.0.0.1:8787/sessions/<id>/messages/text \
 | `GET /healthz` | Check that the server is alive (no API key) |
 | `GET /sessions` · `POST /sessions` | List numbers and their status · add a new number; optional `name`, `device_name` (shown in the phone's Linked devices list, default `Warust`) and `device_type` (`desktop`, `chrome`, `firefox`, `safari`, `edge`) |
 | `GET /sessions/{id}/qr` · `POST /sessions/{id}/pair-code` | QR code or pairing code |
+| `GET /sessions/{id}/numbers/{phone}` | Whether a number uses WhatsApp: `{"number", "on_whatsapp", "jid"}`. Waits up to 15 s (`504 check_timeout`); `502 check_failed` when WhatsApp refuses |
 | `POST /sessions/{id}/messages/text` | Send text through the anti-ban queue |
 | `POST /sessions/{id}/messages/media` | Photo, video (MP4/MOV), document or sticker from a `path` or `url` |
 | `GET /sessions/{id}/messages/{msg_id}` | Delivery status of one message |
@@ -166,6 +167,42 @@ Only messages that have already been sent (not ones still in the queue) can be p
 A message to a number that has never chatted with your number is rejected (`403 cold_contact`) unless
 the request includes `"allow_cold": true`. This is deliberate, because messaging cold contacts is a
 common reason numbers get banned.
+
+### Human-like sending
+
+Messages from the API (`messages/text`, `messages/media`, `forward`) and automatic trigger replies go
+out the way a person sends them, after the usual gap between messages:
+
+1. The number comes online, if **Show when you are online** is on (**Settings → Privacy**), and goes offline
+   again 30-90 seconds after the last such message.
+2. When the chat has unread messages, they are marked as read first (blue ticks only when **Send read
+   receipts** is on), with a short pause for reading.
+3. "Typing…" shows for as long as the text takes to type at a random 3-6 characters per second (1.5 to
+   25 seconds), with a short pause halfway through long texts. A file without a caption gets a short
+   wait instead. Typing only shows when **Show "typing" to the other person while replying** is on.
+
+The API still answers `202` right away; the `message.status` webhook says when it was sent. Add
+`"typing": false` to a request to send it without these steps, or set `"human": false` under
+`"sending"` in `settings.json` to turn them off for every message.
+
+## Headless (server)
+
+`warust --headless` runs the numbers, the REST API and the webhooks without a window, tray or desktop
+notifications, for a server without a screen. Other apps use the REST API and webhooks as above.
+
+```bash
+warust --headless pair "Sales" --phone 628123456789   # prints a pairing code; without --phone, a QR code
+warust --headless api enable --port 8787              # turns the REST API on and prints its key
+warust --headless run                                 # keeps every number connected until SIGINT/SIGTERM
+warust --headless sessions                            # lists the saved numbers
+```
+
+Data lives in `WARUST_DATA` when set (e.g. `WARUST_DATA=/var/lib/warust`), else in `./data` when it
+holds warust data, else in the user's data folder. `api enable`/`disable` also turn the API on or off
+in a `run` that is already going, within a second. In the desktop app the same switch is in
+**Webhook & API → REST API**. The binary still needs the desktop libraries it was built with (on Linux at least
+`libasound2`), but no display. The API listens on `127.0.0.1` only: put a reverse proxy with HTTPS in
+front of it to reach it from another machine. warust does not update itself in headless mode.
 
 ## Webhook
 

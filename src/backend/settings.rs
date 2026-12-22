@@ -151,11 +151,14 @@ pub struct Sending {
     pub gap_secs: u64,
     /// Random extra wait of up to this many seconds.
     pub jitter_secs: u64,
+    /// Messages from the REST API go out the way a person sends them
+    /// (#208): online, reading the chat, typing for a while first.
+    pub human: bool,
 }
 
 impl Default for Sending {
     fn default() -> Self {
-        Self { gap_secs: 4, jitter_secs: 2 }
+        Self { gap_secs: 4, jitter_secs: 2, human: true }
     }
 }
 
@@ -381,7 +384,7 @@ mod tests {
         assert_eq!(old.api.port, 9000);
         assert!(!old.api.enabled && old.api.key.starts_with("wr_"));
         assert_eq!(old.sending.gap(), Duration::from_secs(4));
-        assert_eq!(Sending { gap_secs: 1, jitter_secs: 0 }.gap(), Duration::from_secs(3));
+        assert_eq!(Sending { gap_secs: 1, jitter_secs: 0, human: true }.gap(), Duration::from_secs(3));
     }
 
     #[test]

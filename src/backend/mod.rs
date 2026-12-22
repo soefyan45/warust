@@ -240,6 +240,11 @@ pub struct Presence {
 
 /// Whether the numbers announce "online": the setting allows it and a window
 /// is in front.
+/// The numbers saved in `data_dir` as (id, name), without starting them.
+pub fn saved_sessions(data_dir: &std::path::Path) -> Vec<(String, String)> {
+    Registry::load(data_dir).entries.into_iter().map(|e| (e.id, e.name)).collect()
+}
+
 pub fn online_wanted(share: bool, active: bool) -> bool {
     share && active
 }
@@ -425,8 +430,9 @@ pub enum Command {
     StatusReply { id: String, msg_id: String, text: String },
     /// Queue a forwarded text message to each chat (paced like any send).
     Forward { id: String, chats: Vec<String>, msg_id: String },
-    /// Queue a message from the REST API under an id chosen by the caller.
-    Enqueue { id: String, chat: String, body: session::Body, local_id: String },
+    /// Queue a message from the REST API under an id chosen by the caller;
+    /// `human` sends it the way a person would (#208).
+    Enqueue { id: String, chat: String, body: session::Body, local_id: String, human: bool },
     /// Pin a message for everyone (for `length`), or unpin it. `msg_id` is a real
     /// WhatsApp id from `chat`'s messages.
     Pin { id: String, chat: String, msg_id: String, pinned: bool, length: store::PinLength },
@@ -473,7 +479,8 @@ impl Backend {
     let watcher = state.clone();
     runtime.spawn(async move {
         loop {
-            if watcher.settings().updates.auto_check {
+            // A server is updated by its admin, not by warust (#208).
+            if watcher.settings().updates.auto_check && !crate::platform::headless() {
                 let found = tokio::task::spawn_blocking(update::check).await.unwrap_or_default();
                 if !matches!(found, update::UpdateState::Failed(_)) {
                     fetch_update(&watcher, found);
@@ -1113,8 +1120,8 @@ async fn run(
                     _ => log::warn!("load older: nothing to anchor on in {chat}"),
                 }
             }
-            Command::Enqueue { id, chat, body, local_id } => match (running.get(&id), stores.get(&id)) {
-                (Some(r), Some(store)) => r.enqueue_as(&id, chat, body, local_id, &state, store),
+            Command::Enqueue { id, chat, body, local_id, human } => match (running.get(&id), stores.get(&id)) {
+                (Some(r), Some(store)) => r.enqueue_as(&id, chat, body, local_id, human, &state, store),
                 _ => log::warn!("api send: session {id} is not running"),
             },
             Command::CheckUpdate => {
