@@ -215,6 +215,7 @@ curl -s "${H[@]}" $API/sessions/s1762591234/messages/api-1762591300123456789
 | [`GET /sessions/{id}/messages/{msg_id}`](#get-sessionsidmessagesmsg_id) | One message and its delivery status |
 | [`POST /sessions/{id}/messages/{msg_id}/forward`](#post-sessionsidmessagesmsg_idforward) | Forward a message to 1-5 chats |
 | [`POST /sessions/{id}/messages/{msg_id}/pin`](#post-sessionsidmessagesmsg_idpin) | Pin or unpin a message |
+| [`POST /sessions/{id}/messages/{msg_id}/react`](#post-sessionsidmessagesmsg_idreact) | React to a message, or take the reaction back |
 
 #### `GET /healthz`
 
@@ -393,6 +394,14 @@ Body `{"pinned": true, "duration": "24h" | "7d" | "30d"}` (`duration` defaults t
 unpinning). `202 {"status": "pinning" | "unpinning", "id", "chat", "duration"}`; the pin shows in the
 chat once WhatsApp accepted it. Errors: `not_connected`, `invalid_duration`, `message_not_found`,
 `not_sent_yet` (409: still queued).
+
+#### `POST /sessions/{id}/messages/{msg_id}/react`
+
+Body `{"emoji": "👍"}`; an empty or missing `emoji` takes this number's reaction back. Works on
+incoming and own messages, in chats and groups, and goes through the send queue like a message.
+`202 {"status": "reacting" | "unreacting", "id", "chat", "emoji"}`; the reaction shows in the chat,
+and a `message.reaction` event goes out, once WhatsApp accepted it. Errors: `not_connected`,
+`invalid_emoji`, `message_not_found`, `not_sent_yet` (409: still queued).
 
 ### Sending rules
 

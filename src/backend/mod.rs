@@ -440,6 +440,8 @@ pub enum Command {
     DeleteMessage { id: String, chat: String, msg_id: String, everyone: bool },
     /// Give one of our own sent text messages a new text (#73).
     EditMessage { id: String, chat: String, msg_id: String, text: String },
+    /// React to a message with an emoji, or (empty) take our reaction back (#212).
+    React { id: String, chat: String, msg_id: String, emoji: String },
     /// Save new settings; restarts the API server when its part changed.
     SaveSettings(Settings),
     /// Look for a new release now ("Check now" in Settings).
@@ -1373,6 +1375,18 @@ async fn run(
                 match (running.get(&id), found) {
                     (Some(r), Some(chat)) => r.edit(session::PinTarget { chat, msg_id, sender: None }, text),
                     _ => log::warn!("edit: session {id} is not running, or the message is gone or not ours"),
+                }
+            }
+            Command::React { id, chat, msg_id, emoji } => {
+                let found = state.book(&id).and_then(|book| {
+                    let jid = book.normalize(&chat);
+                    let c = book.chats.iter().find(|c| c.jid == jid)?;
+                    let m = c.messages.iter().find(|m| m.id == msg_id && !m.deleted && !m.id.starts_with("local-"))?;
+                    Some((c.jid.clone(), m.from_me, m.sender.clone()))
+                });
+                match (running.get(&id), found) {
+                    (Some(r), Some((chat, from_me, sender))) => r.react(session::PinTarget { chat, msg_id, sender: (!from_me).then_some(sender) }, emoji),
+                    _ => log::warn!("react: session {id} is not running, or the message is gone or not sent yet"),
                 }
             }
             Command::Seen { id, chat } => {

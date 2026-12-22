@@ -2501,6 +2501,8 @@ enum MsgAction {
     ReplyPrivately,
     /// Keep a copy of the downloaded photo, video or file (#167).
     Save,
+    /// React with this emoji, or (empty) take our reaction back (#212).
+    React(String),
 }
 
 /// What can be done with a group member from their message (#136).
@@ -3075,6 +3077,9 @@ fn on_message_event(event: MsgEvent, state: &mut State, session: &SessionView, c
         MsgEvent::Menu(MsgAction::Pin(length), msg_id) => {
             commands.push(Command::Pin { id: session.id.clone(), chat: chat.jid.clone(), msg_id, pinned: true, length });
         }
+        MsgEvent::Menu(MsgAction::React(emoji), msg_id) => {
+            commands.push(Command::React { id: session.id.clone(), chat: chat.jid.clone(), msg_id, emoji });
+        }
         MsgEvent::Menu(MsgAction::Unpin, msg_id) => {
             commands.push(Command::Pin { id: session.id.clone(), chat: chat.jid.clone(), msg_id, pinned: false, length: PinLength::Days7 });
         }
@@ -3252,9 +3257,58 @@ fn pinned_bar(ui: &mut Ui, p: &Palette, chat: &Chat) {
     ui.add_space(4.0);
 }
 
+/// The emoji offered first for a reaction, as on WhatsApp.
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+/// More emoji behind "+" in the reactions row.
+const MORE_REACTIONS: &str = "😀 😁 🤣 😊 😍 🥰 😘 😎 🤩 🥳 🤔 🤗 🤭 😅 😬 🙄 😴 🥺 😭 😡 🤯 😱 🤝 👏 🙌 👌 ✌️ 🤞 💪 👀 🔥 ✨ 🎉 💯 ✅ ❌ 💔 💙 💚 🌹";
+
+/// The reactions row at the top of the message menu (#212): the quick emoji
+/// and "+" for more; picking the emoji we reacted with takes it back.
+fn reaction_row(ui: &mut Ui, m: &ChatMsg) -> Option<MsgAction> {
+    let p = theme::palette(ui.ctx());
+    let ours = m.shown_reactions().find(|r| r.from_me).map(|r| r.emoji.clone());
+    let mut picked: Option<String> = None;
+    let mut cell = |ui: &mut Ui, e: &str, size: f32| {
+        let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+        let chosen = ours.as_deref() == Some(e);
+        if chosen || response.hovered() {
+            ui.painter().rect_filled(rect, size / 2.0, if chosen { p.selected } else { p.raised });
+        }
+        widgets::paint_text(ui, rect, e, fonts::ui(size * 0.62, Weight::Regular), p.text, Align::Center);
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            picked = Some(if chosen { String::new() } else { e.to_owned() });
+        }
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for e in QUICK_REACTIONS {
+            cell(ui, e, 32.0);
+        }
+        ui.menu_button("+", |ui| {
+            let list: Vec<&str> = MORE_REACTIONS.split(' ').collect();
+            for row in list.chunks(8) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for e in row {
+                        cell(ui, e, 32.0);
+                    }
+                });
+            }
+        })
+        .response
+        .on_hover_text(tr("More reactions", "Reaksi lain"));
+    });
+    picked.map(MsgAction::React)
+}
+
 /// Right-click / long-press menu of a message bubble; returns the chosen action.
 fn message_menu(ui: &mut Ui, m: &ChatMsg, pinned: bool, group: bool) -> Option<MsgAction> {
     let mut action = None;
+    // A message that went out or came in can take a reaction (#212).
+    if !m.id.starts_with("local-") && !matches!(m.status, Delivery::Queued | Delivery::Failed(_)) {
+        action = reaction_row(ui, m);
+        ui.separator();
+    }
     if matches!(m.status, Delivery::Failed(_)) && ui.button(tr("Retry", "Kirim ulang")).clicked() {
         action = Some(MsgAction::Retry);
     }

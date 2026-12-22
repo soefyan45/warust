@@ -85,6 +85,8 @@ pub enum Body {
     Delete { target: PinTarget, everyone: bool },
     /// A new text for one of our own sent text messages (#73).
     Edit { target: PinTarget, text: String },
+    /// Our emoji reaction on a message, or (empty) taking it back (#212).
+    React { target: PinTarget, emoji: String },
 }
 
 /// The message a `Body::Reply` quotes.
@@ -463,6 +465,13 @@ impl Running {
         let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::Edit { target, text }, human: false });
     }
 
+    /// Queues our reaction on a message (empty takes it back); the bubble
+    /// shows it once WhatsApp took it (#212).
+    pub fn react(&self, target: PinTarget, emoji: String) {
+        let chat = target.chat.clone();
+        let _ = self.queue.send(Outgoing { local_id: String::new(), chat, body: Body::React { target, emoji }, human: false });
+    }
+
     /// The WhatsApp client, for calls placed from a chat.
     pub fn client(&self) -> Arc<Client> {
         self.client.clone()
@@ -481,8 +490,8 @@ impl Running {
     /// API); `human` sends it the way a person would (#208).
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_as(&self, id: &str, chat: String, body: Body, local_id: String, human: bool, state: &Updater, store: &Mutex<Store>) {
-        if matches!(body, Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. }) {
-            return log::warn!("session {id}: pins, deletes and edits go through `pin`, `delete` and `edit`, not the message queue");
+        if matches!(body, Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. } | Body::React { .. }) {
+            return log::warn!("session {id}: pins, deletes, edits and reactions go through `pin`, `delete`, `edit` and `react`, not the message queue");
         }
         let forwarded = matches!(body, Body::Forward(_) | Body::Forwarded(_));
         // A forwarded file shows (and is described) as the file itself.
@@ -497,14 +506,14 @@ impl Running {
             Body::Voice(_) => "[Pesan suara]".to_owned(),
             Body::Contact { name, .. } => format!("[Kontak] {name}"),
             Body::StatusReply { text, .. } | Body::Mention { text, .. } | Body::Reply { text, .. } | Body::Forward(text) => text.clone(),
-            Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. } | Body::Forwarded(_) => String::new(),
+            Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. } | Body::React { .. } | Body::Forwarded(_) => String::new(),
         };
         let media = match shown_body {
             Body::Text(_) | Body::StatusReply { .. } | Body::Mention { .. } | Body::Reply { .. } | Body::Forward(_) | Body::Contact { .. } => None,
             Body::File { path, .. } => Some(media::describe_sent(path)),
             Body::Sticker(path) => Some(media::describe_sent_sticker(path)),
             Body::Voice(path) => Some(media::describe_sent_voice(path)),
-            Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. } | Body::Forwarded(_) => None,
+            Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. } | Body::React { .. } | Body::Forwarded(_) => None,
         };
         let record = store::msg_record(&chat, &local_id, true, "", &shown, unix_secs(), &Delivery::Queued, false);
         let mut record = store::with_media(record, media);
@@ -1631,6 +1640,11 @@ async fn send_worker(
                 last = Some(Instant::now());
                 continue;
             }
+            Outgoing { body: Body::React { target, emoji }, .. } => {
+                send_reaction(&id, &client, &state, &chats, target, emoji).await;
+                last = Some(Instant::now());
+                continue;
+            }
             Outgoing { body: Body::Edit { target, text }, .. } => {
                 send_edit(&id, &client, &state, &chats, target, text).await;
                 last = Some(Instant::now());
@@ -1942,6 +1956,30 @@ async fn send_edit(id: &str, client: &Client, state: &Updater, chats: &Mutex<Sto
     }
 }
 
+/// Sends our reaction (empty: takes it back); the bubble shows it once
+/// WhatsApp took it (#212).
+async fn send_reaction(id: &str, client: &Client, state: &Updater, chats: &Mutex<Store>, target: PinTarget, emoji: String) {
+    let Ok(chat_jid) = target.chat.parse::<Jid>() else {
+        return;
+    };
+    let sender_jid = target.sender.as_deref().and_then(|s| s.parse::<Jid>().ok());
+    let from_me = target.sender.is_none();
+    let PinTarget { chat, msg_id, .. } = target;
+    let addressed = match MessageId::new(msg_id.as_str()).and_then(|mid| MessageRef::new(&chat_jid, mid, sender_jid.as_ref(), from_me)) {
+        Ok(addressed) => addressed,
+        Err(e) => return log::warn!("session {id}: cannot address message {msg_id} to react: {e}"),
+    };
+    match client.send_reaction(&addressed, &emoji).await {
+        Ok(_) => {
+            let own = client.pn().map(|pn| pn.to_string()).unwrap_or_default();
+            let ts = (unix_nanos() / 1_000_000) as i64;
+            state.record(id, chats, &[store::reaction_record(&msg_id, &own, true, &emoji, ts)]);
+            state.emit(id, "message.reaction", json!({ "id": msg_id, "chat": chat, "from": store::bare(&own), "from_me": true, "emoji": emoji }));
+        }
+        Err(e) => log::warn!("session {id}: reaction failed: {e}"),
+    }
+}
+
 /// A vCard 3.0 for one phone number, as WhatsApp sends contact cards; the
 /// `waid` lets the card open the person's chat.
 fn vcard(name: &str, number: &str) -> String {
@@ -2004,7 +2042,7 @@ async fn prepare(client: &Client, chat: &Jid, body: Body) -> Result<wa::Message,
         }
         // The original wa::Message is not kept, so the text is rebuilt with
         // the same markers `prepare_for_forward` sets (score 1: first hop).
-        Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. } => Err("a pin, delete or edit is not a message".to_owned()),
+        Body::Pin { .. } | Body::Delete { .. } | Body::Edit { .. } | Body::React { .. } => Err("a pin, delete, edit or reaction is not a message".to_owned()),
         Body::Forward(text) => {
             let mut context = wa::ContextInfo::default();
             context.is_forwarded = Some(true);

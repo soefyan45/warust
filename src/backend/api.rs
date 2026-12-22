@@ -72,6 +72,7 @@ fn router(context: Context) -> Router {
         .route("/sessions/{id}/messages/{msg_id}", get(get_message))
         .route("/sessions/{id}/messages/{msg_id}/forward", post(forward_message))
         .route("/sessions/{id}/messages/{msg_id}/pin", post(pin_message))
+        .route("/sessions/{id}/messages/{msg_id}/react", post(react_message))
         .route("/sessions/{id}/webhook", put(put_webhook))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found", "Endpoint not found") })
         .with_state(context)
@@ -701,6 +702,45 @@ async fn pin_message(
             "chat": chat,
             "duration": body.pinned.then_some(length.code()),
         })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct ReactBody {
+    /// One emoji; empty or null takes our reaction back.
+    emoji: Option<String>,
+}
+
+/// Reacts to a message with an emoji, or takes our reaction back (#212).
+#[allow(clippy::result_large_err)] // `Answer`, as in every other handler
+async fn react_message(
+    _: Authed,
+    State(context): State<Context>,
+    Path((id, msg_id)): Path<(String, String)>,
+    Json(body): Json<ReactBody>,
+) -> Answer {
+    let view = session(&context, &id)?;
+    if view.status != Status::Connected {
+        return Err(error(StatusCode::CONFLICT, "not_connected", "Number is not connected"));
+    }
+    let emoji = body.emoji.map(|e| e.trim().to_owned()).unwrap_or_default();
+    // One emoji, which may be a sequence (skin tone, ZWJ, flag); plain text is refused.
+    if emoji.chars().count() > 16 || emoji.chars().any(char::is_whitespace) || (!emoji.is_empty() && emoji.is_ascii()) {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_emoji", "emoji must be one emoji, or empty to take the reaction back"));
+    }
+    let real = view.book.aliases.get(&msg_id).cloned().unwrap_or_else(|| msg_id.clone());
+    let Some(chat) = view.book.chats.iter().find(|c| c.messages.iter().any(|m| m.id == real && !m.deleted)) else {
+        return Err(error(StatusCode::NOT_FOUND, "message_not_found", "Message not found"));
+    };
+    if real.starts_with("local-") {
+        return Err(error(StatusCode::CONFLICT, "not_sent_yet", "Message is still queued"));
+    }
+    let chat = chat.jid.clone();
+    send(&context, Command::React { id: id.clone(), chat: chat.clone(), msg_id: real.clone(), emoji: emoji.clone() })?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "status": if emoji.is_empty() { "unreacting" } else { "reacting" }, "id": real, "chat": chat, "emoji": emoji })),
     )
         .into_response())
 }
