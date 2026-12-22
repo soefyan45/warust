@@ -253,6 +253,7 @@ impl Running {
         };
         let (client, id) = (self.client.clone(), id.to_owned());
         tokio::spawn(async move {
+            let jid = chatstate_jid(&client, &jid).await;
             let sent = if typing { client.chatstate().send_composing(&jid).await } else { client.chatstate().send_paused(&jid).await };
             if let Err(e) = sent {
                 log::debug!("session {id}: typing indicator not sent: {e}");
@@ -268,6 +269,7 @@ impl Running {
         };
         let (client, id) = (self.client.clone(), id.to_owned());
         tokio::spawn(async move {
+            let jid = chatstate_jid(&client, &jid).await;
             let sent = if on { client.chatstate().send_recording(&jid).await } else { client.chatstate().send_paused(&jid).await };
             if let Err(e) = sent {
                 log::debug!("session {id}: recording indicator not sent: {e}");
@@ -1698,6 +1700,19 @@ fn reading_time(chars: usize) -> Duration {
     Duration::from_millis((800 + chars as u64 * 40).min(4_000))
 }
 
+/// Where "typing" goes for `jid`: a contact's LID when it is known, since
+/// chats on WhatsApp are LID-addressed now and a phone may drop the
+/// indicator sent to the number (#208); else `jid` itself.
+async fn chatstate_jid(client: &Client, jid: &Jid) -> Jid {
+    if !jid.server.is_pn_family() {
+        return jid.clone();
+    }
+    match client.get_lid_pn_entry(jid).await {
+        Ok(Some(entry)) => format!("{}@lid", entry.lid).parse::<Jid>().unwrap_or_else(|_| jid.clone()),
+        _ => jid.clone(),
+    }
+}
+
 /// Shows "typing" in `jid` for `length`, sent again every `COMPOSE_REFRESH`.
 async fn compose(client: &Client, jid: &Jid, length: Duration, show: bool) {
     let mut left = length;
@@ -1743,6 +1758,7 @@ async fn act_human(id: &str, client: &Client, state: &Updater, jid: &Jid, chat: 
         wait_ms(1_000, 3_000).await;
         return online;
     };
+    let jid = &chatstate_jid(client, jid).await;
     let chars = text.chars().count();
     let total = typing_time(chars, pick(TYPING_SPEED.0, TYPING_SPEED.1));
     if chars > LONG_TEXT {
