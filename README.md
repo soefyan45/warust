@@ -482,6 +482,7 @@ def valid(secret: str, body: bytes, signature: str) -> bool:
 | `message.status` | A message from this number was sent, delivered, read, or failed | `id`, `status`; for sends from warust also `local_id`, `chat`, `error` |
 | `message.edited` | A message was edited | `id`, `chat`, `text` (the new text) |
 | `message.deleted` | A message was deleted for everyone | `id`, `chat` |
+| `message.reaction` | Someone, or this number from the phone, reacted to a message or took a reaction back | `id` (the message reacted to), `chat`, `from`, `from_me`, `emoji` (empty when taken back) |
 | `status.received` | A contact posted a status | `id`, `from`, `push_name`, `text`, `timestamp`, `media` |
 | `session.status` | The number connected, disconnected, needs pairing, and so on | `status`, `detail` (as in [`GET /sessions`](#get-sessions)) |
 

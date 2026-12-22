@@ -839,6 +839,30 @@ fn on_edit(state: &Updater, id: &str, chats: &Arc<Mutex<Store>>, chat: &str, tar
     state.emit(id, "message.edited", json!({ "id": target, "chat": chat, "text": text }));
 }
 
+/// A reaction: the id of the message it is on, its emoji (empty when taken
+/// back) and when it was made in milliseconds, if the message says (#212).
+fn reaction_of(message: &wa::Message) -> Option<(String, String, Option<i64>)> {
+    let reaction = message.get_base_message().reaction_message.as_option()?;
+    let target = reaction.key.as_option()?.id.clone().filter(|id| !id.is_empty())?;
+    Some((target, reaction.text.clone().unwrap_or_default(), reaction.sender_timestamp_ms))
+}
+
+/// A reaction from the contact or from our phone: the bubble shows it under
+/// it, and the webhook hears of it.
+fn on_reaction(state: &Updater, id: &str, chats: &Arc<Mutex<Store>>, ctx: &MessageContext, target: &str, emoji: &str, at: Option<i64>) {
+    let source = &ctx.info.source;
+    let (chat, sender) = (source.chat.to_string(), source.sender.to_string());
+    let ts = at.unwrap_or_else(|| ctx.info.timestamp.timestamp_millis());
+    state.record(id, chats, &[store::reaction_record(target, &sender, source.is_from_me, emoji, ts)]);
+    state.emit(id, "message.reaction", json!({
+        "id": target,
+        "chat": chat,
+        "from": store::bare(&sender),
+        "from_me": source.is_from_me,
+        "emoji": emoji,
+    }));
+}
+
 /// Removes the downloaded file of a message that is being deleted.
 fn remove_media_file(state: &Updater, id: &str, msg_id: &str) {
     let file = state.book(id).and_then(|book| book.media_of(msg_id).and_then(|m| m.file.clone()));
@@ -1124,6 +1148,10 @@ fn on_message(
     }
     if let Some((target, text)) = edited(&ctx.message) {
         on_edit(state, id, chats, &chat, &target, &text);
+        return;
+    }
+    if let Some((target, emoji, at)) = reaction_of(&ctx.message) {
+        on_reaction(state, id, chats, ctx, &target, &emoji, at);
         return;
     }
     let Some(text) = body(&ctx.message) else {
@@ -1512,13 +1540,19 @@ fn history_records(compressed: &[u8], media_dir: &Path, own: &[String], now: i64
             let Some(key) = info.key.as_option() else { continue };
             let Some(msg_id) = key.id.as_ref().filter(|i| !i.is_empty()) else { continue };
             let Some(message) = info.message.as_option() else { continue };
-            let Some(text) = body(message) else { continue };
             let from_me = key.from_me.unwrap_or(false);
             let sender = key
                 .participant
                 .clone()
                 .or_else(|| info.participant.clone())
                 .unwrap_or_else(|| chat.clone());
+            // A reaction kept as a message of its own (#212).
+            if let Some((target, emoji, at)) = reaction_of(message) {
+                let ts = at.unwrap_or_else(|| info.message_timestamp.unwrap_or(0) as i64 * 1000);
+                records.push(store::reaction_record(&target, &sender, from_me, &emoji, ts));
+                continue;
+            }
+            let Some(text) = body(message) else { continue };
             let status = if from_me { Delivery::Sent } else { Delivery::Received };
             let ts = info.message_timestamp.unwrap_or(0) as i64;
             let record = store::msg_record(&chat, msg_id, from_me, &sender, &text, ts, &status, false);
@@ -1530,6 +1564,14 @@ fn history_records(compressed: &[u8], media_dir: &Path, own: &[String], now: i64
             let record = with_quote_of(record, message);
             let (background, color) = status_colors(message);
             records.push(store::with_colors(record, background, color));
+            // The reactions on it, as the phone keeps them (#212).
+            for reaction in &info.reactions {
+                let Some(by) = reaction.key.as_option() else { continue };
+                let by_me = by.from_me.unwrap_or(false);
+                let who = by.participant.clone().or_else(|| by.remote_jid.clone()).unwrap_or_else(|| chat.clone());
+                let ts = reaction.sender_timestamp_ms.unwrap_or(0);
+                records.push(store::reaction_record(msg_id, &who, by_me, reaction.text.as_deref().unwrap_or_default(), ts));
+            }
             // A business account's verified name (#195); its level comes live.
             if let (false, Some(name)) = (from_me, info.verified_biz_name.as_deref().map(str::trim).filter(|n| !store::blank_name(n)))
                 && businesses.insert(store::bare(&sender))

@@ -1611,6 +1611,31 @@ fn own_look(m: &ChatMsg) -> bool {
     m.from_me && !theme::mint()
 }
 
+/// The emoji under a bubble (#212): the three most chosen, then how many
+/// reacted when more than one did; and who reacted with what, one per line.
+fn reactions_pill(ui: &Ui, p: &Palette, book: &Book, m: &ChatMsg) -> Option<(std::sync::Arc<egui::Galley>, String)> {
+    let counts = m.reaction_counts();
+    if counts.is_empty() || m.deleted {
+        return None;
+    }
+    let total: usize = counts.iter().map(|(_, n)| n).sum();
+    let mut job = egui::text::LayoutJob::default();
+    let picked: String = counts.iter().take(3).map(|(e, _)| *e).collect();
+    emoji::append(&mut job, &picked, egui::TextFormat::simple(fonts::ui(13.0, Weight::Regular), p.text));
+    if total > 1 {
+        job.append(&format!(" {total}"), 0.0, egui::TextFormat::simple(fonts::ui(12.0, Weight::Medium), p.text_2));
+    }
+    let who = m
+        .shown_reactions()
+        .map(|r| {
+            let name = if r.from_me { tr("You", "Anda").to_owned() } else { super::sender_label(book, &r.sender) };
+            format!("{name}  {}", r.emoji)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((ui.painter().layout_job(job), who))
+}
+
 /// What a message deleted for everyone shows instead of its text (#72).
 fn deleted_line(m: &ChatMsg) -> &'static str {
     if m.from_me {
@@ -2967,6 +2992,10 @@ fn msg_search_bar(ui: &mut Ui, p: &Palette, state: &mut State, session: &Session
 
 /// Room under a failed bubble for its "Not sent · Retry" line.
 const FAILED_FOOT: f32 = 22.0;
+/// Room under a bubble for its reactions pill, which also overlaps its
+/// bottom edge (#212).
+const REACTION_FOOT: f32 = 20.0;
+const REACTION_OVERLAP: f32 = 6.0;
 
 /// "Not sent · Retry" under a failed bubble, its right edge at `right_top`
 /// (Pego `Status pesan keluar` · Gagal). True when it was clicked.
@@ -3366,8 +3395,10 @@ fn messages(
         /// Space above the bubble that starts a new run.
         lead: f32,
         size: egui::Vec2,
-        /// Room under the bubble for "Not sent · Retry" (Pego: failed).
+        /// Room under the bubble for "Not sent · Retry" (Pego: failed) and the reactions.
         foot: f32,
+        /// The reactions pill (#212) and who reacted with what, for its tooltip.
+        reactions: Option<(std::sync::Arc<egui::Galley>, String)>,
     }
     enum Item<'a> {
         Day(String),
@@ -3449,8 +3480,9 @@ fn messages(
             text_size.x.max(meta.size().x + if tick.is_some() { 20.0 } else { 0.0 }).max(media_space.x).max(link_space.x).max(quote_space.x).max(head_space.x) + 28.0,
             head_space.y + quote_space.y + link_space.y + media_space.y + text_size.y + meta.size().y + 20.0,
         );
-        let foot = if matches!(m.status, Delivery::Failed(_)) { FAILED_FOOT } else { 0.0 };
-        items.push(Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot }));
+        let reactions = reactions_pill(ui, p, book, m);
+        let foot = if matches!(m.status, Delivery::Failed(_)) { FAILED_FOOT } else { 0.0 } + if reactions.is_some() { REACTION_FOOT } else { 0.0 };
+        items.push(Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot, reactions }));
     }
     if let Some(label) = typing {
         let typing_word = tr("typing…", "mengetik…");
@@ -3546,7 +3578,7 @@ fn messages(
                         painter.galley(pos2(cx - w / 2.0, cy - galley.size().y / 2.0), galley, color);
                         y += DIVIDER;
                     }
-                    Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot }) => {
+                    Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot, reactions }) => {
                         y += lead;
                         // A failed message is drawn faded (Pego: 70%).
                         let failed = matches!(m.status, Delivery::Failed(_));
@@ -3705,6 +3737,19 @@ fn messages(
                             icons::paint(ui, mark, icon, 15.0, tint);
                             ui.interact(mark, ui.scope_id().with(("tick", &m.id)), Sense::hover()).on_hover_text(delivery_label(&m.status));
                         }
+                        // The reactions pill sits on the bubble's bottom edge, on the side
+                        // the bubble starts from (#212).
+                        let react_h = if let Some((galley, who)) = reactions {
+                            let pill_size = vec2(galley.size().x + 16.0, REACTION_FOOT + REACTION_OVERLAP - 2.0);
+                            let x = if m.from_me { rect.right() - 10.0 - pill_size.x } else { rect.left() + 10.0 };
+                            let pill = Rect::from_min_size(pos2(x, rect.bottom() - REACTION_OVERLAP), pill_size);
+                            painter.rect(pill, pill_size.y / 2.0, p.raised, Stroke::new(1.0, p.border), StrokeKind::Inside);
+                            painter.galley(pill.center() - galley.size() / 2.0, galley, p.text);
+                            ui.interact(pill, ui.scope_id().with(("reactions", &m.id)), Sense::hover()).on_hover_text(who);
+                            REACTION_FOOT
+                        } else {
+                            0.0
+                        };
                         if failed {
                             ui.set_opacity(opacity);
                             painter.set_opacity(opacity);
@@ -3712,7 +3757,7 @@ fn messages(
                         if let Delivery::Failed(reason) = &m.status {
                             let why = crate::trf!("Failed to send: {reason}", "Gagal terkirim: {reason}");
                             ui.interact(rect, ui.scope_id().with(("failed", &m.id)), Sense::hover()).on_hover_text(&why);
-                            if retry_link(ui, p, pos2(rect.right(), rect.bottom() + 4.0), &m.id, &why) {
+                            if retry_link(ui, p, pos2(rect.right(), rect.bottom() + 4.0 + react_h), &m.id, &why) {
                                 clicked = Some(MsgEvent::Menu(MsgAction::Retry, m.id.clone()));
                             }
                         }
@@ -6420,6 +6465,7 @@ mod photo_album_tests {
             forwarded: false,
             deleted,
             edited: false,
+            reactions: Vec::new(),
             link: None,
         };
         let messages = vec![
@@ -6459,6 +6505,7 @@ mod quote_jump_tests {
             forwarded: false,
             deleted: false,
             edited: false,
+            reactions: Vec::new(),
             link: None,
         };
         let chat = Chat { jid: "628111@s.whatsapp.net".to_owned(), unread: 0, messages: vec![msg("A1"), msg("A2"), msg("A3")], done_at: None, archived: false, pins: Vec::new(), muted_until: None, pinned_at: None };
