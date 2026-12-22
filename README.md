@@ -124,57 +124,298 @@ usual.
 
 ## REST API
 
-Enable it in **Webhook & API → REST API**. The server only listens on `127.0.0.1` (default port 8787), and
-every request needs the API key as an `Authorization: Bearer <key>` header.
+Other apps (a CRM, a shop, a script) use warust through a small REST API on the same machine: add
+and pair numbers, check numbers, send messages, and read chats. warust tells them what happens
+through the [webhook](#webhook).
+
+### Turning it on
+
+- Desktop app: **Webhook & API → REST API**. It shows the address and the API key.
+- [Headless](#headless-server): `warust --headless api enable [--port 8787]` turns it on and prints
+  the key; `api disable` turns it off and `api key` prints it again. A running `run` follows within
+  a second.
+
+The server listens on `http://127.0.0.1:8787` only (the port can be changed). To reach it from
+another machine, put a reverse proxy with HTTPS in front of it.
+
+### Requests and answers
+
+- Every endpoint except `GET /healthz` needs the API key as `Authorization: Bearer <key>`;
+  without it the answer is `401 unauthorized`.
+- Request bodies are JSON (`Content-Type: application/json`); answers are always JSON.
+- Actions that WhatsApp carries out later (sending, pairing, logging out, marking read) answer `202
+  Accepted` right away. The result follows in a `GET` or a [webhook](#webhook) event.
+- Errors always look like this, with the HTTP status that fits:
+
+```json
+{"error": {"code": "cold_contact", "message": "This number has never messaged your number. Send `allow_cold: true` if that is intended."}}
+```
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `unauthorized` | 401 | API key wrong or missing |
+| `not_found` | 404 | No such endpoint |
+| `session_not_found` | 404 | No number with this `{id}` |
+| `chat_not_found` · `message_not_found` | 404 | Not in this number's chats |
+| `not_connected` | 409 | The number is not connected (the message says its status) |
+| `cold_contact` | 403 | The recipient never wrote to this number; see [cold contacts](#cold-contacts) |
+| `invalid_to` · `invalid_phone` · `invalid_text` · `invalid_name` · … | 400 | A field is wrong; the message says which |
+| `backend_stopped` | 503 | warust is shutting down |
+
+**Ids.** A number is a *session* with an id like `s1762591234` (from `GET /sessions`). A chat is a
+*JID*: `628123456789@s.whatsapp.net` for a person, `120363…@g.us` for a group. Where a body takes
+`to`, a phone number with the country code works too (`628123456789`, `+62 812-3456-789`); a number
+starting with `0` is refused.
+
+### Quick start
 
 ```bash
-curl -X POST http://127.0.0.1:8787/sessions/<id>/messages/text \
-  -H 'Authorization: Bearer <API key>' \
-  -H 'Content-Type: application/json' \
-  -d '{"to": "628123456789", "text": "Hello from warust"}'
+KEY='wr_...'                      # the API key
+API=http://127.0.0.1:8787
+H=(-H "Authorization: Bearer $KEY" -H 'Content-Type: application/json')
+
+# 1. Add a number and link it with a pairing code (or scan the QR from GET …/qr)
+curl -s "${H[@]}" -X POST $API/sessions -d '{"name": "Sales"}'
+#    → {"id": "s1762591234", "status": "starting", ...}
+curl -s "${H[@]}" -X POST $API/sessions/s1762591234/pair-code -d '{"phone": "628123456789"}'
+curl -s "${H[@]}" $API/sessions/s1762591234/qr
+#    → {"status": "pairing", "qr": "2@...", "pair_code": "ABCD1234"}
+#    Phone: WhatsApp → Linked devices → Link a device → Link with phone number instead
+
+# 2. Wait until "status" is "connected"
+curl -s "${H[@]}" $API/sessions/s1762591234
+
+# 3. Check the recipient uses WhatsApp, then send
+curl -s "${H[@]}" $API/sessions/s1762591234/numbers/628987654321
+curl -s "${H[@]}" -X POST $API/sessions/s1762591234/messages/text \
+  -d '{"to": "628987654321", "text": "Hello from warust"}'
+#    → 202 {"id": "api-1762591300123456789", "status": "queued", "next": "GET /sessions/s1762591234/messages/api-..."}
+
+# 4. Follow it: queued → sent → delivered → read (or the message.status webhook)
+curl -s "${H[@]}" $API/sessions/s1762591234/messages/api-1762591300123456789
 ```
+
+### Endpoints
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /healthz` | Check that the server is alive (no API key) |
-| `GET /sessions` · `POST /sessions` | List numbers and their status · add a new number; optional `name`, `device_name` (shown in the phone's Linked devices list, default `Warust`) and `device_type` (`desktop`, `chrome`, `firefox`, `safari`, `edge`) |
-| `GET /sessions/{id}/qr` · `POST /sessions/{id}/pair-code` | QR code or pairing code |
-| `GET /sessions/{id}/numbers/{phone}` | Whether a number uses WhatsApp: `{"number", "on_whatsapp", "jid"}`. Waits up to 15 s (`504 check_timeout`); `502 check_failed` when WhatsApp refuses |
-| `POST /sessions/{id}/messages/text` | Send text through the anti-ban queue |
-| `POST /sessions/{id}/messages/media` | Photo, video (MP4/MOV), document or sticker from a `path` or `url` |
-| `GET /sessions/{id}/messages/{msg_id}` | Delivery status of one message |
-| `POST /sessions/{id}/messages/{msg_id}/forward` | Forward a text message to 1-5 recipients (`{"to": ["628123456789", ...]}`), through the anti-ban queue. Media is rejected with `400 not_forwardable` |
-| `POST /sessions/{id}/messages/{msg_id}/pin` | Pin or unpin a message, body `{"pinned": true, "duration": "24h"\|"7d"\|"30d"}` (`duration` defaults to `7d`, ignored when unpinning) |
-| `GET /sessions/{id}/chats` · `GET /sessions/{id}/statuses` | List of chats and statuses from the last 24 hours |
-| `POST /sessions/{id}/chats/{jid}/read` | Mark a chat as read: sends the blue ticks and syncs to the phone. Optional body `{"read": false}` to mark it unread |
-| `POST /sessions/{id}/chats/{jid}/archive` | Archive or unarchive: body `{"archived": true}` or `{"archived": false}` |
-| `PUT /sessions/{id}/webhook` | Webhook URL specific to this number |
-| `POST /sessions/{id}/logout` · `DELETE /sessions/{id}` | Unlink · delete the number |
+| [`GET /healthz`](#get-healthz) | Is the server up (no API key) |
+| [`GET /sessions`](#get-sessions) · [`GET /sessions/{id}`](#get-sessions) | Numbers and their status |
+| [`POST /sessions`](#post-sessions) | Add a number |
+| [`PATCH /sessions/{id}`](#patch-sessionsid) · [`DELETE /sessions/{id}`](#delete-sessionsid) | Rename · delete a number |
+| [`GET /sessions/{id}/qr`](#get-sessionsidqr) · [`POST /sessions/{id}/pair-code`](#post-sessionsidpair-code) | Link a number |
+| [`POST /sessions/{id}/logout`](#post-sessionsidlogout) | Unlink a number, keep it in the list |
+| [`PUT /sessions/{id}/webhook`](#put-sessionsidwebhook) | A webhook URL for this number |
+| [`GET /sessions/{id}/numbers/{phone}`](#get-sessionsidnumbersphone) | Does a number use WhatsApp |
+| [`GET /sessions/{id}/chats`](#get-sessionsidchats) | Chats |
+| [`POST /sessions/{id}/chats/{jid}/read`](#post-sessionsidchatsjidread) · [`…/archive`](#post-sessionsidchatsjidarchive) | Mark read or unread · archive |
+| [`GET /sessions/{id}/statuses`](#get-sessionsidstatuses) | Status updates of the last 24 hours |
+| [`POST /sessions/{id}/messages/text`](#post-sessionsidmessagestext) | Send a text, or a reply |
+| [`POST /sessions/{id}/messages/media`](#post-sessionsidmessagesmedia) | Send a photo, video, document or sticker |
+| [`GET /sessions/{id}/messages/{msg_id}`](#get-sessionsidmessagesmsg_id) | One message and its delivery status |
+| [`POST /sessions/{id}/messages/{msg_id}/forward`](#post-sessionsidmessagesmsg_idforward) | Forward a message to 1-5 chats |
+| [`POST /sessions/{id}/messages/{msg_id}/pin`](#post-sessionsidmessagesmsg_idpin) | Pin or unpin a message |
 
-`{jid}` is the chat JID from `GET /sessions/{id}/chats` (e.g. `628123456789@s.whatsapp.net` or
-`120363...@g.us`); the chat list response includes `unread` and `archived`. Both endpoints reply `202`,
-and need a connected number (`409 not_connected`) and a chat that already exists (`404 chat_not_found`).
-The blue ticks are only sent when **Send read receipts** in Settings is on (default: off).
+#### `GET /healthz`
 
-To reply to (quote) a message, add `"reply_to": "<message id>"` to the `messages/text` body. The id
-comes from `message.received`, `GET /sessions/{id}/chats`, or the id returned by an earlier send; the
-message must exist in the `to` chat, otherwise the response is `404 reply_not_found`; a message that is
-still in the queue (not yet sent) cannot be replied to yet: `409 reply_not_sent`.
+No API key. `200 {"ok": true, "version": "0.1.11"}`.
 
-Pins are sent to WhatsApp and answered with `202`; a new pin only shows up in the chat once WhatsApp has accepted it.
-Only messages that have already been sent (not ones still in the queue) can be pinned.
+#### `GET /sessions`
 
-A message to a number that has never chatted with your number is rejected (`403 cold_contact`) unless
-the request includes `"allow_cold": true`. This is deliberate, because messaging cold contacts is a
-common reason numbers get banned.
+`200 {"sessions": [ … ]}`, each number like this (`GET /sessions/{id}` answers one of them):
 
-### Human-like sending
+```json
+{
+  "id": "s1762591234",
+  "name": "Sales",
+  "device_name": "Warust",
+  "device_type": "desktop",
+  "phone": "+62 812-****-4410",
+  "status": "connected",
+  "detail": null,
+  "has_qr": false,
+  "pair_code": null,
+  "queue": 0,
+  "incoming_today": 12,
+  "sent_today": 30,
+  "webhook_url": "https://example.com/hook"
+}
+```
+
+- `phone` is masked; `null` until the number is linked.
+- `status`: `starting`, `pairing` (waiting for the QR or the code), `connected`, `reconnecting`,
+  `logged_out` (unlinked from the phone: pair again), `banned`, `replaced` (opened elsewhere),
+  `locked` (another warust uses the same data), `failed`. `detail` explains `banned` and `failed`.
+- `queue`: messages waiting in the send queue; `incoming_today` and `sent_today` count the last 24
+  hours. `webhook_url` is the URL its events go to (its own, else the global one).
+
+#### `POST /sessions`
+
+Adds a number and starts pairing. All fields are optional:
+
+| Field | Default | |
+|---|---|---|
+| `name` | `Number <n>` | The name in warust |
+| `device_name` | `Warust` | How it shows in the phone's **Linked devices** |
+| `device_type` | `desktop` | `desktop`, `chrome`, `firefox`, `safari` or `edge` |
+
+`201 {"id", "name", "device_name", "device_type", "status": "starting", "next"}`. Errors:
+`invalid_device_name`, `invalid_device_type`.
+
+#### `PATCH /sessions/{id}`
+
+Body `{"name": "New name"}`. `200 {"id", "name"}`; `invalid_name` when it is empty or too long.
+
+#### `DELETE /sessions/{id}`
+
+Unlinks the number (when linked) and deletes it with its chats. `202 {"status": "removing"}`.
+
+#### `GET /sessions/{id}/qr`
+
+`200 {"status", "qr", "pair_code"}`. While `status` is `pairing`, `qr` holds the QR text: draw it as a
+QR code and scan it on the phone (**Linked devices → Link a device**). It changes every few seconds,
+so read it again. `pair_code` is set after `POST …/pair-code`.
+
+#### `POST /sessions/{id}/pair-code`
+
+Body `{"phone": "628123456789"}`: the number being linked, with country code. `202 {"status":
+"requested", "next"}`; the 8-character code then shows as `pair_code` in `GET …/qr`. On the phone:
+**Linked devices → Link a device → Link with phone number instead**. Errors: `already_linked`
+(409), `invalid_phone`.
+
+#### `POST /sessions/{id}/logout`
+
+Unlinks the number from the phone and keeps it in the list (to pair again later). `202 {"status":
+"logging_out"}`.
+
+#### `PUT /sessions/{id}/webhook`
+
+Body `{"url": "https://example.com/hook-sales"}` sends this number's events there instead of the
+global URL; `{"url": null}` (or `""`) goes back to the global one. `200 {"session", "override",
+"webhook_url"}`; `invalid_url` unless it is `http://` or `https://`.
+
+#### `GET /sessions/{id}/numbers/{phone}`
+
+Asks WhatsApp whether `{phone}` (with country code) uses WhatsApp, through this number. Waits up to 15
+seconds.
+
+```json
+{"number": "628987654321", "on_whatsapp": true, "jid": "628987654321@s.whatsapp.net"}
+```
+
+`on_whatsapp: false` with `jid: null` when it does not. Errors: `not_connected`, `invalid_phone`,
+`check_failed` (502), `check_timeout` (504). Check numbers before writing to them: sending to numbers
+that are not on WhatsApp is a common reason numbers get banned.
+
+#### `GET /sessions/{id}/chats`
+
+Query `limit` (default 50, at most 500).
+
+```json
+{"chats": [{"jid": "628987654321@s.whatsapp.net", "name": "Budi", "is_group": false, "unread": 2,
+            "archived": false, "last_timestamp": 1762591300, "last_text": "Siap, terima kasih"}]}
+```
+
+`name` is `null` when warust does not know one; `last_timestamp` is in Unix seconds.
+
+#### `POST /sessions/{id}/chats/{jid}/read`
+
+Marks the chat read: clears its unread count, syncs it to the phone and, when **Send read receipts**
+is on in Settings (default off), sends blue ticks. Body `{"read": false}` marks it unread instead.
+`202 {"session", "chat", "read"}`. Errors: `not_connected`, `chat_not_found`.
+
+#### `POST /sessions/{id}/chats/{jid}/archive`
+
+Body `{"archived": true}` or `{"archived": false}`; synced to the phone. `202 {"session", "chat",
+"archived"}`. Errors: `not_connected`, `chat_not_found`.
+
+#### `GET /sessions/{id}/statuses`
+
+Status updates of the last 24 hours, by poster (`mine: true` for this number's own):
+
+```json
+{"statuses": [{"from": "628987654321@s.whatsapp.net", "mine": false, "name": "Budi",
+               "updates": [{"id": "3EB0…", "text": "[Gambar] Promo hari ini", "timestamp": 1762591300, "seen": false,
+                            "media": {"kind": "image", "name": null, "size": 81234}}]}]}
+```
+
+#### `POST /sessions/{id}/messages/text`
+
+| Field | | |
+|---|---|---|
+| `to` | required | Phone number with country code, or a JID (a group: `…@g.us`) |
+| `text` | required | Up to 64 KB |
+| `reply_to` | optional | Id of a message in the same chat to quote |
+| `allow_cold` | `false` | Allow a recipient who never wrote to this number ([cold contacts](#cold-contacts)) |
+| `typing` | `true` | Send it the [human-like way](#human-like-sending); `false` sends it as soon as the queue allows |
+
+`202 {"id": "api-…", "status": "queued", "next"}`: the message is in the [send
+queue](#the-send-queue). Errors: `not_connected`, `cold_contact`, `invalid_to`, `invalid_text`,
+`reply_not_found` (404: not in that chat), `reply_not_sent` (409: still queued).
+
+#### `POST /sessions/{id}/messages/media`
+
+| Field | | |
+|---|---|---|
+| `to` | required | As for text |
+| `path` or `url` | one of them | A file on the machine warust runs on, or an `http(s)` URL that warust downloads first |
+| `caption` | `""` | Text under a photo, video or document |
+| `as_sticker` | `false` | Send a picture as a sticker (converted to 512×512 WebP) |
+| `allow_cold`, `typing` | | As for text |
+
+Photos, videos (MP4/MOV) and documents of any type, up to 64 MB. `202` like text.
+Errors: `no_file`, `file_not_found`, `fetch_failed` (502), `too_large` (413), and those of text.
+
+#### `GET /sessions/{id}/messages/{msg_id}`
+
+`{msg_id}` is the `api-…` id a send returned, or a WhatsApp message id (from `message.received`).
+
+```json
+{"id": "3EB0C1D2E3F4", "local_id": "api-1762591300123456789", "chat": "628987654321@s.whatsapp.net",
+ "from_me": true, "text": "Hello from warust", "deleted": false, "timestamp": 1762591300,
+ "status": "delivered", "error": null}
+```
+
+Once sent, `id` is the WhatsApp id and `local_id` the `api-…` one; both keep working. `status`:
+`queued` → `sent` → `delivered` → `read`, or `failed` with the reason in `error`; an incoming
+message is `received`.
+
+#### `POST /sessions/{id}/messages/{msg_id}/forward`
+
+Body `{"to": ["628111…", "628222…"], "allow_cold": false, "typing": true}`, 1 to 5 recipients, each
+checked like a send. A text forwards as text; a photo, video, document or sticker only once its file
+is downloaded in warust (`409 not_downloaded` otherwise). `202 {"messages": [{"to", "id", "status":
+"queued", "next"}, …]}`. Errors: `invalid_to`, `message_not_found`, `not_forwardable`, `cold_contact`.
+
+#### `POST /sessions/{id}/messages/{msg_id}/pin`
+
+Body `{"pinned": true, "duration": "24h" | "7d" | "30d"}` (`duration` defaults to `7d`, ignored when
+unpinning). `202 {"status": "pinning" | "unpinning", "id", "chat", "duration"}`; the pin shows in the
+chat once WhatsApp accepted it. Errors: `not_connected`, `invalid_duration`, `message_not_found`,
+`not_sent_yet` (409: still queued).
+
+### Sending rules
+
+#### The send queue
+
+Every message (from the API, the app or a trigger) goes through one queue per number, one at a time,
+with at least 4 seconds plus 0-2 random seconds between two messages (**Settings → Sending
+(anti-ban)**; never under 3 seconds). A busy queue only makes messages wait; the API answers `202` right away and
+`queue` in `GET /sessions/{id}` shows how many are waiting. Queued messages survive a restart.
+
+#### Cold contacts
+
+A message to a number that has never written to this number is refused (`403 cold_contact`) unless
+the request says `"allow_cold": true`. Groups are not checked. This is deliberate: messaging people
+who do not know the number is the most common reason numbers get banned.
+
+#### Human-like sending
 
 Messages from the API (`messages/text`, `messages/media`, `forward`) and automatic trigger replies go
 out the way a person sends them, after the usual gap between messages:
 
-1. The number comes online, if **Show when you are online** is on (**Settings → Privacy**), and goes offline
-   again 30-90 seconds after the last such message.
+1. The number comes online, if **Show when you are online** is on (**Settings → Privacy**), and goes
+   offline again 30-90 seconds after the last such message.
 2. When the chat has unread messages, they are marked as read first (blue ticks only when **Send read
    receipts** is on), with a short pause for reading.
 3. "Typing…" shows for as long as the text takes to type at a random 3-6 characters per second (1.5 to
@@ -206,20 +447,26 @@ front of it to reach it from another machine. warust does not update itself in h
 
 ## Webhook
 
-Set the URL in **Webhook & API → Webhook**: one global URL, and another URL per number if you need it. Events:
+warust POSTs what happens to your URL. Set it in **Webhook & API → Webhook**: one global URL, with the
+events to send and the signing secret, and another URL per number if you need it (also with [`PUT
+/sessions/{id}/webhook`](#put-sessionsidwebhook)).
 
-| Event | When |
-|---|---|
-| `message.received` | Incoming message |
-| `message.status` | Outgoing message sent, delivered, read, or failed |
-| `message.edited` | A message was edited |
-| `message.deleted` | A message was deleted for everyone |
-| `status.received` | A contact posts a status |
-| `session.status` | Number connected, disconnected, needs pairing, and so on |
+Every request is JSON like this:
 
-Every request contains `{"event", "session", "delivery_id", "timestamp", "data"}` with the headers
-`X-Warust-Event`, `X-Warust-Delivery`, and `X-Warust-Signature: sha256=<hex>`. The signature is the
-HMAC-SHA256 of the raw body with your webhook secret:
+```json
+{
+  "event": "message.received",
+  "session": "s1762591234",
+  "delivery_id": "d1762591300-17",
+  "timestamp": 1762591300,
+  "data": { ... }
+}
+```
+
+with the headers `X-Warust-Event`, `X-Warust-Delivery` and `X-Warust-Signature: sha256=<hex>`.
+`timestamp` is in Unix seconds. Answer with any 2xx; other answers are retried after 5 seconds, 30
+seconds, 2 minutes and 10 minutes. The signature is the HMAC-SHA256 of the raw body with your
+webhook secret:
 
 ```python
 import hashlib, hmac
@@ -229,7 +476,34 @@ def valid(secret: str, body: bytes, signature: str) -> bool:
     return hmac.compare_digest(expected, signature)
 ```
 
-Non-2xx responses are retried after 5 seconds, 30 seconds, 2 minutes, and 10 minutes.
+| Event | When | `data` |
+|---|---|---|
+| `message.received` | A message came in | `id`, `chat`, `from` (sender JID), `push_name`, `is_group`, `text`, `timestamp`, `media` |
+| `message.status` | A message from this number was sent, delivered, read, or failed | `id`, `status`; for sends from warust also `local_id`, `chat`, `error` |
+| `message.edited` | A message was edited | `id`, `chat`, `text` (the new text) |
+| `message.deleted` | A message was deleted for everyone | `id`, `chat` |
+| `status.received` | A contact posted a status | `id`, `from`, `push_name`, `text`, `timestamp`, `media` |
+| `session.status` | The number connected, disconnected, needs pairing, and so on | `status`, `detail` (as in [`GET /sessions`](#get-sessions)) |
+
+`media` is `null` for text, else `{"kind", "name", "mime", "size"}` with `kind` `image`, `video`,
+`audio` (also voice notes), `document`, `sticker` or `location`; `text` then starts with a label in
+brackets, such as `[Gambar]`, followed by the caption. Example `data` of
+`message.received`:
+
+```json
+{"id": "3EB0A1B2C3D4", "chat": "628987654321@s.whatsapp.net", "from": "628987654321@s.whatsapp.net",
+ "push_name": "Budi", "is_group": false, "text": "Mau pesan 2", "timestamp": 1762591300, "media": null}
+```
+
+When a send from the API goes out, `message.status` comes with both ids, so you can match it to the
+`api-…` id the API returned:
+
+```json
+{"id": "3EB0C1D2E3F4", "local_id": "api-1762591300123456789", "chat": "628987654321@s.whatsapp.net",
+ "status": "sent", "error": null}
+```
+
+Later receipts (`delivered`, `read`) carry only `id` and `status`.
 
 ### Triggers
 
