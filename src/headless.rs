@@ -21,7 +21,8 @@ Commands:
   api key                     Print the API address and key.
 
 Data lives in WARUST_DATA when set, else in ./data when it holds warust
-data, else in the user's data folder. Changes from `api` apply when `run` starts.";
+data, else in the user's data folder. A running `run` picks up `api enable`
+and `api disable` within a second.";
 
 /// How long `pair` waits for the phone before giving up.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -113,8 +114,19 @@ fn run() -> i32 {
     log::info!("headless: started; Ctrl-C or SIGTERM stops it");
     let mut said: HashMap<String, String> = HashMap::new();
     let mut api_said = None;
+    let mut api_asked = None;
     while !stopped(&signal, Duration::from_secs(1)) {
         let shared = backend.snapshot();
+        // `api enable`/`disable` from another shell: the API follows the file.
+        let on_disk = Settings::load(crate::platform::data_dir()).api;
+        if on_disk != shared.settings.api && api_asked.as_ref() != Some(&on_disk) {
+            let mut settings = (*shared.settings).clone();
+            settings.api = on_disk.clone();
+            backend.send(Command::SaveSettings(settings));
+            api_asked = Some(on_disk);
+        } else if on_disk == shared.settings.api {
+            api_asked = None;
+        }
         for s in &shared.sessions {
             let mut line = describe(&s.status);
             if s.status == Status::Pairing {
@@ -219,7 +231,7 @@ fn api_enable(port: Option<u16>) -> i32 {
         settings.api.port = port;
     }
     settings.save(dir);
-    println!("REST API on (applies when `run` starts).");
+    println!("REST API on (a running `run` turns it on within a second).");
     api_key()
 }
 
@@ -228,7 +240,7 @@ fn api_disable() -> i32 {
     let mut settings = Settings::load(dir);
     settings.api.enabled = false;
     settings.save(dir);
-    println!("REST API off (applies when `run` starts).");
+    println!("REST API off (a running `run` turns it off within a second).");
     0
 }
 

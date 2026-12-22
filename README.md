@@ -198,8 +198,9 @@ warust --headless sessions                            # lists the saved numbers
 ```
 
 Data lives in `WARUST_DATA` when set (e.g. `WARUST_DATA=/var/lib/warust`), else in `./data` when it
-holds warust data, else in the user's data folder. `api enable`/`disable` take effect the next time
-`run` starts. The binary still needs the desktop libraries it was built with (on Linux at least
+holds warust data, else in the user's data folder. `api enable`/`disable` also turn the API on or off
+in a `run` that is already going, within a second. In the desktop app the same switch is in
+**Webhook & API → REST API**. The binary still needs the desktop libraries it was built with (on Linux at least
 `libasound2`), but no display. The API listens on `127.0.0.1` only: put a reverse proxy with HTTPS in
 front of it to reach it from another machine. warust does not update itself in headless mode.
 
