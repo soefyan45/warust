@@ -275,6 +275,18 @@ pub fn window_title(count: u32) -> String {
     if count == 0 { "warust".to_owned() } else { format!("({count}) warust") }
 }
 
+static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// warust runs without a window (`warust --headless`, #208): no desktop
+/// notifications and no self-updates. Set once, before the backend starts.
+pub fn set_headless() {
+    HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn headless() -> bool {
+    HEADLESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Fills `bytes` from the OS's secure random source.
 pub fn random_bytes(bytes: &mut [u8]) -> bool {
     getrandom::fill(bytes).is_ok()

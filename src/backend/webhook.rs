@@ -150,6 +150,8 @@ pub fn fire_rules(state: &Updater, message: &Incoming) {
             chat: message.chat.clone(),
             body: Body::Text(render(&rule.reply, message, false)),
             local_id: format!("rule-{at}-{}", rule.id),
+            // An automatic reply too reads and types first (#208).
+            human: true,
         });
         let method = if rule.method.eq_ignore_ascii_case("PUT") { "PUT" } else { "POST" };
         tokio::spawn(deliver(state.clone(), delivery, method, signature, body, &RULE_BACKOFF, reply));

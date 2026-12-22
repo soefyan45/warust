@@ -1,10 +1,12 @@
 //! warust desktop app: one process runs the UI, the WhatsApp sessions, the
-//! REST API and the webhooks. The early test tool lives in src/bin/spike.rs.
+//! REST API and the webhooks; `warust --headless` runs them without the UI
+//! (src/headless.rs). The early test tool lives in src/bin/spike.rs.
 
 // A GUI app on Windows: no console window behind it in release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod headless;
 mod i18n;
 mod platform;
 mod tray;
@@ -13,6 +15,11 @@ mod walink;
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // A server without a screen (#208): no window, the backend only.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--headless") {
+        std::process::exit(headless::main(&args[1..]));
+    }
     // Started for a "Chat on WhatsApp" link (#193): the warust already
     // running takes it, else this one opens it once its window is up.
     if let Some((arg, link)) = std::env::args().skip(1).find_map(|a| walink::parse(&a).map(|l| (a, l))) {

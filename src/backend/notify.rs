@@ -92,7 +92,8 @@ pub(crate) fn content(book: &Book, chat: &str, sender: &str, push_name: &str, te
 /// settings say about messages (a call is not a message). Clicking it opens
 /// the chat; the call itself is answered in the app.
 pub(crate) fn incoming_call(state: &Updater, session: &str, jid: &str, push_name: &str, video: bool) {
-    if !state.settings().notify.enabled {
+    // No desktop to show it on (`--headless`, #208).
+    if !state.settings().notify.enabled || crate::platform::headless() {
         return;
     }
     let privacy = state.settings().privacy.clone();
@@ -126,7 +127,7 @@ pub(crate) fn incoming(state: &Updater, session: &str, book: &Book, chat: &str, 
     let settings = state.settings();
     let notify = &settings.notify;
     // A mention gets through even when group notifications are off.
-    if !notify.enabled || (group && !notify.groups && !mentioned) {
+    if !notify.enabled || crate::platform::headless() || (group && !notify.groups && !mentioned) {
         return;
     }
     let jid = book.normalize(chat);

@@ -62,6 +62,7 @@ fn router(context: Context) -> Router {
         .route("/sessions/{id}/qr", get(get_qr))
         .route("/sessions/{id}/pair-code", post(pair_code))
         .route("/sessions/{id}/logout", post(logout))
+        .route("/sessions/{id}/numbers/{phone}", get(check_number))
         .route("/sessions/{id}/chats", get(list_chats))
         .route("/sessions/{id}/chats/{jid}/read", post(mark_read))
         .route("/sessions/{id}/chats/{jid}/archive", post(archive_chat))
@@ -228,6 +229,41 @@ async fn pair_code(_: Authed, State(context): State<Context>, Path(id): Path<Str
     send(&context, Command::PairCode { id: id.clone(), phone })?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "requested", "next": format!("GET /sessions/{id}/qr → pair_code") })))
         .into_response())
+}
+
+/// How long `GET …/numbers/{phone}` waits for WhatsApp's answer.
+const NUMBER_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether a phone number uses WhatsApp (#208), asked through this number.
+async fn check_number(_: Authed, State(context): State<Context>, Path((id, phone)): Path<(String, String)>) -> Answer {
+    let view = session(&context, &id)?;
+    if view.status != Status::Connected {
+        let (status, _) = view.status.code();
+        return Err(error(StatusCode::CONFLICT, "not_connected", format!("Session is not connected ({status})")));
+    }
+    let number: String = phone.chars().filter(char::is_ascii_digit).collect();
+    if number.starts_with('0') || !(8..=15).contains(&number.len()) {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_phone", "The number must include the country code, e.g. 628123456789"));
+    }
+    // Marked as being checked here, so an older answer is not read back.
+    let key = super::Typing::key(&id, &number);
+    if let Ok(mut shared) = context.shared.lock() {
+        Arc::make_mut(&mut shared.number_checks).insert(key.clone(), super::NumberCheck::Checking);
+    }
+    send(&context, Command::CheckNumber { id, number: number.clone() })?;
+    let started = std::time::Instant::now();
+    loop {
+        let check = context.shared.lock().ok().and_then(|s| s.number_checks.get(&key).cloned());
+        match check {
+            Some(super::NumberCheck::OnWhatsApp(jid)) => return Ok(Json(json!({ "number": number, "on_whatsapp": true, "jid": jid })).into_response()),
+            Some(super::NumberCheck::Not) => return Ok(Json(json!({ "number": number, "on_whatsapp": false, "jid": null })).into_response()),
+            Some(super::NumberCheck::Failed(why)) => return Err(error(StatusCode::BAD_GATEWAY, "check_failed", why)),
+            Some(super::NumberCheck::Checking) | None if started.elapsed() < NUMBER_CHECK_WAIT => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            _ => return Err(error(StatusCode::GATEWAY_TIMEOUT, "check_timeout", "WhatsApp did not answer in time")),
+        }
+    }
 }
 
 async fn logout(_: Authed, State(context): State<Context>, Path(id): Path<String>) -> Answer {
@@ -429,6 +465,13 @@ struct SendText {
     reply_to: Option<String>,
     #[serde(default)]
     allow_cold: bool,
+    /// Online, reading and typing before it goes out (#208); `false` skips it.
+    #[serde(default = "yes")]
+    typing: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 async fn send_text(_: Authed, State(context): State<Context>, Path(id): Path<String>, Json(body): Json<SendText>) -> Answer {
@@ -449,7 +492,7 @@ async fn send_text(_: Authed, State(context): State<Context>, Path(id): Path<Str
         }
     };
     let local_id = new_local_id();
-    send(&context, Command::Enqueue { id: id.clone(), chat, body: message, local_id: local_id.clone() })?;
+    send(&context, Command::Enqueue { id: id.clone(), chat, body: message, local_id: local_id.clone(), human: body.typing })?;
     Ok(queued(&local_id, &id))
 }
 
@@ -466,6 +509,8 @@ struct SendMedia {
     as_sticker: bool,
     #[serde(default)]
     allow_cold: bool,
+    #[serde(default = "yes")]
+    typing: bool,
 }
 
 /// Fetches a URL into `data/uploads/`, at most `media::MAX_BYTES`.
@@ -517,7 +562,7 @@ async fn send_media(_: Authed, State(context): State<Context>, Path(id): Path<St
     }
     let message = if body.as_sticker { Body::Sticker(path) } else { Body::File { path, caption: body.caption } };
     let local_id = new_local_id();
-    send(&context, Command::Enqueue { id: id.clone(), chat, body: message, local_id: local_id.clone() })?;
+    send(&context, Command::Enqueue { id: id.clone(), chat, body: message, local_id: local_id.clone(), human: body.typing })?;
     Ok(queued(&local_id, &id))
 }
 
@@ -559,6 +604,8 @@ struct Forward {
     to: Vec<String>,
     #[serde(default)]
     allow_cold: bool,
+    #[serde(default = "yes")]
+    typing: bool,
 }
 
 /// Forwards a stored text message to other chats through the paced queue.
@@ -607,6 +654,7 @@ async fn forward_message(
                 chat: chat.clone(),
                 body: super::session::forward_body(message, &context.data_dir).ok_or_else(|| error(StatusCode::BAD_REQUEST, "not_forwardable", "This message cannot be forwarded"))?,
                 local_id: local_id.clone(),
+                human: body.typing,
             },
         )?;
         queued.push(json!({ "to": chat, "id": local_id, "status": "queued", "next": format!("GET /sessions/{id}/messages/{local_id}") }));
@@ -684,6 +732,13 @@ async fn put_webhook(_: Authed, State(context): State<Context>, Path(id): Path<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_sends_type_first_unless_told_not_to() {
+        let parse = |body: &str| whatsapp_rust::serde_json::from_str::<SendText>(body).unwrap().typing;
+        assert!(parse(r#"{"to":"628111","text":"halo"}"#));
+        assert!(!parse(r#"{"to":"628111","text":"halo","typing":false}"#));
+    }
 
     #[test]
     fn targets() {
