@@ -2503,6 +2503,66 @@ enum MsgAction {
     Save,
     /// React with this emoji, or (empty) take our reaction back (#212).
     React(String),
+    /// Copy the part of the text that was selected when the menu opened (#11).
+    CopySelection(String),
+}
+
+/// Keeps a text selection in a bubble through a right-click (#11). egui takes
+/// a press of any mouse button on a selectable label as the start of a new
+/// selection, so the selection as it was before the right button went down is
+/// put back; and the selected text is kept for "Copy selection".
+#[derive(Default)]
+struct KeepSelection {
+    /// egui's label selections at the end of the last pass without the right button.
+    before: Option<egui::text_selection::LabelSelectionState>,
+    /// The text selected last; empty once a left press or Escape may have changed it.
+    selected: String,
+}
+
+impl egui::plugin::Plugin for KeepSelection {
+    fn debug_name(&self) -> &'static str {
+        "KeepSelection"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut Ui) {
+        if ui.input(|i| i.pointer.primary_pressed() || i.key_pressed(egui::Key::Escape)) {
+            self.selected.clear();
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut Ui) {
+        let right = ui.input(|i| {
+            let b = egui::PointerButton::Secondary;
+            i.pointer.button_pressed(b) || i.pointer.button_down(b) || i.pointer.button_released(b)
+        });
+        let labels = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>();
+        let mut labels = labels.lock();
+        if !right {
+            self.before = labels.has_selection().then(|| labels.clone());
+        } else if let Some(before) = self.before.as_ref().filter(|_| !self.selected.is_empty()) {
+            *labels = before.clone();
+        }
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::TextSelectionSettled(text) = command {
+                self.selected = text.clone();
+            }
+        }
+    }
+}
+
+/// The text selected in the bubbles, if any is (#11).
+fn kept_selection(ctx: &egui::Context) -> Option<String> {
+    let keep = ctx.plugin_opt::<KeepSelection>()?;
+    let text = keep.lock().selected.clone();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Where the selection in a bubble waits for its menu (#11).
+fn menu_selection_id(msg_id: &str) -> egui::Id {
+    egui::Id::unique("menu_selection").with(msg_id)
 }
 
 /// What can be done with a group member from their message (#136).
@@ -3057,7 +3117,7 @@ fn on_message_event(event: MsgEvent, state: &mut State, session: &SessionView, c
             }
         }
         // Handled inline where the menu is shown.
-        MsgEvent::Menu(MsgAction::Copy, _) => {}
+        MsgEvent::Menu(MsgAction::Copy | MsgAction::CopySelection(_), _) => {}
         MsgEvent::Menu(MsgAction::Forward, msg_id) => {
             let ready = |m: &&ChatMsg| m.forwardable() || m.forwardable_media() == Some(true);
             if let Some(m) = chat.messages.iter().find(|m| m.id == msg_id).filter(ready) {
@@ -3334,6 +3394,12 @@ fn message_menu(ui: &mut Ui, m: &ChatMsg, pinned: bool, group: bool) -> Option<M
         None if m.forwardable() && ui.button(tr("Forward", "Teruskan")).clicked() => action = Some(MsgAction::Forward),
         None => {}
     }
+    // What was selected when the menu opened, else the whole text (#11).
+    if let Some(selected) = ui.data(|d| d.get_temp::<String>(menu_selection_id(&m.id)))
+        && ui.button(tr("Copy selection", "Salin pilihan")).clicked()
+    {
+        action = Some(MsgAction::CopySelection(selected));
+    }
     // Media without a caption has nothing to copy.
     if !caption(m).is_empty() && ui.button(tr("Copy", "Salin")).clicked() {
         action = Some(MsgAction::Copy);
@@ -3413,6 +3479,9 @@ fn messages(
         start = start.min(index.saturating_sub(10));
     }
     let shown: &[ChatMsg] = &chat.messages[start..];
+    if ui.ctx().plugin_opt::<KeepSelection>().is_none() {
+        ui.ctx().add_plugin(KeepSelection::default());
+    }
     let mut clicked = None;
     let now = time::now();
     // Set by the pinned bar: scroll to this message, then flash it for a moment.
@@ -3660,11 +3729,26 @@ fn messages(
                         let mut action = None;
                         // A deleted message has nothing left to reply to, copy, forward or pin.
                         if !m.deleted {
+                            // A right-click on text with a selection in it keeps that selection for the menu (#11).
+                            if ui.input(|i| i.pointer.secondary_released()) && ui.rect_contains_pointer(rect) {
+                                let selected = kept_selection(ui.ctx()).filter(|s| text.as_ref().is_some_and(|g| g.text().contains(s.as_str())));
+                                ui.data_mut(|d| {
+                                    if let Some(s) = selected {
+                                        d.insert_temp(menu_selection_id(&m.id), s);
+                                    } else {
+                                        d.remove_temp::<String>(menu_selection_id(&m.id));
+                                    }
+                                });
+                            }
                             // A right-click anywhere on the bubble, also on what takes clicks of its own
                             // above it (a photo, a voice note, the text), opens the menu (#182).
                             bubble.container_context_menu(|ui| action = message_menu(ui, m, chat.is_pinned(&m.id, now), group));
                             // The same menu from a ⋯ beside the bubble, for a plain click (#3).
                             if let Some(picked) = more_button(ui, &p, rect, m).and_then(|btn| {
+                                // A left click on ⋯ ends any selection: the menu copies the whole text.
+                                if btn.clicked() {
+                                    ui.data_mut(|d| d.remove_temp::<String>(menu_selection_id(&m.id)));
+                                }
                                 let mut picked = None;
                                 egui::Popup::menu(&btn).show(|ui| picked = message_menu(ui, m, chat.is_pinned(&m.id, now), group));
                                 picked
@@ -3781,6 +3865,7 @@ fn messages(
                         // "Salin" copies the whole caption; egui does not expose the label selection, Cmd/Ctrl+C copies a partial one.
                         match action {
                             Some(MsgAction::Copy) => ui.ctx().copy_text(caption(m)),
+                            Some(MsgAction::CopySelection(selected)) => ui.ctx().copy_text(selected),
                             Some(action) => clicked = Some(MsgEvent::Menu(action, m.id.clone())),
                             None => {}
                         }
