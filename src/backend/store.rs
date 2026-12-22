@@ -86,6 +86,21 @@ pub struct ChatMsg {
     pub edited: bool,
     /// The preview of the link in its text (#203). Record key `lnk`.
     pub link: Option<LinkPreview>,
+    /// Emoji reactions, one per person (#212); a taken-back one stays with
+    /// an empty emoji so an older one cannot come back.
+    pub reactions: Vec<Reaction>,
+}
+
+/// One person's emoji reaction on a message (#212).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reaction {
+    /// Who reacted, as WhatsApp sent it (bare JID); unused for our own.
+    pub sender: String,
+    pub from_me: bool,
+    /// Empty when it was taken back.
+    pub emoji: String,
+    /// When it was made, Unix milliseconds.
+    pub ts: i64,
 }
 
 /// A link's title, description and picture, as a message carries it (#203).
@@ -119,6 +134,48 @@ impl ChatMsg {
     pub fn forwardable(&self) -> bool {
         !self.deleted && self.media.is_none() && !self.text.trim().is_empty() && self.text != "[Lokasi]" && !self.text.starts_with("[Kontak]")
     }
+
+    /// Reactions that show, oldest first.
+    pub fn shown_reactions(&self) -> impl Iterator<Item = &Reaction> {
+        self.reactions.iter().filter(|r| !r.emoji.is_empty())
+    }
+
+    /// Each emoji with how many chose it, the most chosen first (ties: the
+    /// earliest first).
+    pub fn reaction_counts(&self) -> Vec<(&str, usize)> {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for r in self.shown_reactions() {
+            match counts.iter_mut().find(|(e, _)| *e == r.emoji) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((&r.emoji, 1)),
+            }
+        }
+        counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        counts
+    }
+}
+
+/// Puts one person's reaction on a message: it replaces theirs unless it is
+/// older. LID and phone-number senders count as one person.
+fn put_reaction(list: &mut Vec<Reaction>, new: Reaction, lids: &HashMap<String, String>) {
+    let who = |r: &Reaction| (!r.from_me).then(|| normalize_with(lids, &r.sender));
+    let key = who(&new);
+    match list.iter_mut().find(|r| who(r) == key) {
+        Some(old) if old.ts > new.ts => {}
+        Some(old) => *old = new,
+        None => list.push(new),
+    }
+}
+
+/// Prefers the phone-number JID of a LID once it is known.
+fn normalize_with(lids: &HashMap<String, String>, jid: &str) -> String {
+    let bare = bare(jid);
+    if bare.ends_with("@lid")
+        && let Some(pn) = lids.get(&bare)
+    {
+        return pn.clone();
+    }
+    bare
 }
 
 /// The message a reply quotes.
@@ -403,18 +460,14 @@ pub struct Book {
     /// Messages read on the phone before they reached warust (#8): a
     /// `readto` for them came first, so it waits for them here.
     read_early: HashSet<String>,
+    /// Reactions that came before their message (history order, #212).
+    reactions_early: HashMap<String, Vec<Reaction>>,
 }
 
 impl Book {
     /// Prefer the phone-number JID so a contact seen as LID and as number is one chat.
     pub fn normalize(&self, jid: &str) -> String {
-        let bare = bare(jid);
-        if bare.ends_with("@lid") {
-            if let Some(pn) = self.lid_to_pn.get(&bare) {
-                return pn.clone();
-            }
-        }
-        bare
+        normalize_with(&self.lid_to_pn, jid)
     }
 
     /// Phone contacts with a name (JID, name), by name: what a contact card
@@ -683,7 +736,7 @@ impl Book {
                     return;
                 }
                 let jid = self.normalize(&chat);
-                let message = ChatMsg {
+                let mut message = ChatMsg {
                     id,
                     from_me: record.get("me").and_then(Value::as_bool).unwrap_or(false),
                     sender: text("from").unwrap_or_default(),
@@ -708,7 +761,11 @@ impl Book {
                     deleted: false,
                     edited: false,
                     link: record.get("lnk").and_then(LinkPreview::parse),
+                    reactions: Vec::new(),
                 };
+                for reaction in self.reactions_early.remove(&message.id).unwrap_or_default() {
+                    put_reaction(&mut message.reactions, reaction, &self.lid_to_pn);
+                }
                 let unread = record.get("unread").and_then(Value::as_bool).unwrap_or(false);
                 let read_early = self.read_early.remove(&message.id);
                 let chat = self.chat_mut(&jid);
@@ -792,9 +849,28 @@ impl Book {
                             m.quote = None;
                             m.mentions.clear();
                             m.mentions_me = false;
+                            m.reactions.clear();
                             return;
                         }
                     }
+                }
+            }
+            // An emoji reaction, or one taken back (#212).
+            Some("react") => {
+                let (Some(id), Some(emoji)) = (text("id"), text("emoji")) else {
+                    return;
+                };
+                let reaction = Reaction {
+                    sender: text("from").map(|f| bare(&f)).unwrap_or_default(),
+                    from_me: record.get("me").and_then(Value::as_bool).unwrap_or(false),
+                    emoji,
+                    ts: record.get("ts").and_then(Value::as_i64).unwrap_or(0),
+                };
+                let lids = &self.lid_to_pn;
+                match self.chats.iter_mut().flat_map(|c| c.messages.iter_mut()).find(|m| m.id == id) {
+                    Some(m) if !m.deleted => put_reaction(&mut m.reactions, reaction, lids),
+                    Some(_) => {}
+                    None => put_reaction(self.reactions_early.entry(id).or_default(), reaction, lids),
                 }
             }
             Some("rekey") => {
@@ -1186,6 +1262,12 @@ pub fn deleted_record(id: &str) -> Value {
 /// The message `id` now says `text` (a caption for media).
 pub fn edit_record(id: &str, text: &str) -> Value {
     json!({ "t": "edit", "id": id, "text": text })
+}
+
+/// A reaction on the message `id`, or (with an empty `emoji`) one taken
+/// back; `ts` in milliseconds (#212).
+pub fn reaction_record(id: &str, from: &str, from_me: bool, emoji: &str, ts: i64) -> Value {
+    json!({ "t": "react", "id": id, "from": bare(from), "me": from_me, "emoji": emoji, "ts": ts })
 }
 
 /// The message `id` was deleted for me.
@@ -1670,6 +1752,63 @@ mod tests {
         let m = &b.chats[0].messages[0];
         assert_eq!(m.text, "new");
         assert!(m.edited);
+    }
+
+    #[test]
+    fn a_reaction_is_replaced_taken_back_and_never_overwritten_by_an_older_one() {
+        let chat = "1@s.whatsapp.net";
+        let msg = |id: &str| msg_record(chat, id, true, "me@s.whatsapp.net", "hi", 1, &Delivery::Sent, false);
+        let b = book(&[
+            msg("x"),
+            reaction_record("x", chat, false, "👍", 2_000),
+            reaction_record("x", chat, false, "❤️", 3_000),
+            // History repeating the first one later changes nothing.
+            reaction_record("x", chat, false, "👍", 2_000),
+            reaction_record("x", "me@s.whatsapp.net", true, "😂", 2_500),
+        ]);
+        let m = &b.chats[0].messages[0];
+        let shown: Vec<_> = m.shown_reactions().map(|r| (r.from_me, r.emoji.as_str())).collect();
+        assert_eq!(shown, [(false, "❤️"), (true, "😂")]);
+        let b = book(&[msg("x"), reaction_record("x", chat, false, "👍", 2_000), reaction_record("x", chat, false, "", 3_000), reaction_record("x", chat, false, "👍", 2_000)]);
+        assert_eq!(b.chats[0].messages[0].shown_reactions().count(), 0);
+    }
+
+    #[test]
+    fn a_reaction_before_its_message_waits_for_it_and_survives_a_restart() {
+        let chat = "5@g.us";
+        let records = [
+            reaction_record("x", "7@s.whatsapp.net", false, "🙏", 2_000),
+            msg_record(chat, "x", false, "9@s.whatsapp.net", "hi", 1, &Delivery::Received, false),
+            reaction_record("x", "8@s.whatsapp.net", false, "🙏", 2_100),
+            reaction_record("x", "9@s.whatsapp.net", false, "👍", 2_200),
+        ];
+        let m = &reopen(&records).chats[0].messages[0];
+        assert_eq!(m.reaction_counts(), [("🙏", 2), ("👍", 1)]);
+    }
+
+    #[test]
+    fn a_member_seen_as_lid_and_as_number_reacts_once() {
+        let chat = "5@g.us";
+        let b = book(&[
+            lid_record("77@lid", "7@s.whatsapp.net"),
+            msg_record(chat, "x", false, "9@s.whatsapp.net", "hi", 1, &Delivery::Received, false),
+            reaction_record("x", "77@lid", false, "👍", 2_000),
+            reaction_record("x", "7@s.whatsapp.net", false, "🔥", 3_000),
+        ]);
+        let shown: Vec<_> = b.chats[0].messages[0].shown_reactions().map(|r| r.emoji.as_str()).collect();
+        assert_eq!(shown, ["🔥"]);
+    }
+
+    #[test]
+    fn a_message_deleted_for_everyone_loses_its_reactions() {
+        let chat = "1@s.whatsapp.net";
+        let b = book(&[
+            msg_record(chat, "x", false, chat, "hi", 1, &Delivery::Received, false),
+            reaction_record("x", chat, true, "👍", 2_000),
+            deleted_record("x"),
+            reaction_record("x", chat, false, "👍", 3_000),
+        ]);
+        assert!(b.chats[0].messages[0].reactions.is_empty());
     }
 
     #[test]

@@ -1611,6 +1611,31 @@ fn own_look(m: &ChatMsg) -> bool {
     m.from_me && !theme::mint()
 }
 
+/// The emoji under a bubble (#212): the three most chosen, then how many
+/// reacted when more than one did; and who reacted with what, one per line.
+fn reactions_pill(ui: &Ui, p: &Palette, book: &Book, m: &ChatMsg) -> Option<(std::sync::Arc<egui::Galley>, String)> {
+    let counts = m.reaction_counts();
+    if counts.is_empty() || m.deleted {
+        return None;
+    }
+    let total: usize = counts.iter().map(|(_, n)| n).sum();
+    let mut job = egui::text::LayoutJob::default();
+    let picked: String = counts.iter().take(3).map(|(e, _)| *e).collect();
+    emoji::append(&mut job, &picked, egui::TextFormat::simple(fonts::ui(13.0, Weight::Regular), p.text));
+    if total > 1 {
+        job.append(&format!(" {total}"), 0.0, egui::TextFormat::simple(fonts::ui(12.0, Weight::Medium), p.text_2));
+    }
+    let who = m
+        .shown_reactions()
+        .map(|r| {
+            let name = if r.from_me { tr("You", "Anda").to_owned() } else { super::sender_label(book, &r.sender) };
+            format!("{name}  {}", r.emoji)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((ui.painter().layout_job(job), who))
+}
+
 /// What a message deleted for everyone shows instead of its text (#72).
 fn deleted_line(m: &ChatMsg) -> &'static str {
     if m.from_me {
@@ -2476,6 +2501,68 @@ enum MsgAction {
     ReplyPrivately,
     /// Keep a copy of the downloaded photo, video or file (#167).
     Save,
+    /// React with this emoji, or (empty) take our reaction back (#212).
+    React(String),
+    /// Copy the part of the text that was selected when the menu opened (#11).
+    CopySelection(String),
+}
+
+/// Keeps a text selection in a bubble through a right-click (#11). egui takes
+/// a press of any mouse button on a selectable label as the start of a new
+/// selection, so the selection as it was before the right button went down is
+/// put back; and the selected text is kept for "Copy selection".
+#[derive(Default)]
+struct KeepSelection {
+    /// egui's label selections at the end of the last pass without the right button.
+    before: Option<egui::text_selection::LabelSelectionState>,
+    /// The text selected last; empty once a left press or Escape may have changed it.
+    selected: String,
+}
+
+impl egui::plugin::Plugin for KeepSelection {
+    fn debug_name(&self) -> &'static str {
+        "KeepSelection"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut Ui) {
+        if ui.input(|i| i.pointer.primary_pressed() || i.key_pressed(egui::Key::Escape)) {
+            self.selected.clear();
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut Ui) {
+        let right = ui.input(|i| {
+            let b = egui::PointerButton::Secondary;
+            i.pointer.button_pressed(b) || i.pointer.button_down(b) || i.pointer.button_released(b)
+        });
+        let labels = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>();
+        let mut labels = labels.lock();
+        if !right {
+            self.before = labels.has_selection().then(|| labels.clone());
+        } else if let Some(before) = self.before.as_ref().filter(|_| !self.selected.is_empty()) {
+            *labels = before.clone();
+        }
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::TextSelectionSettled(text) = command {
+                self.selected = text.clone();
+            }
+        }
+    }
+}
+
+/// The text selected in the bubbles, if any is (#11).
+fn kept_selection(ctx: &egui::Context) -> Option<String> {
+    let keep = ctx.plugin_opt::<KeepSelection>()?;
+    let text = keep.lock().selected.clone();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Where the selection in a bubble waits for its menu (#11).
+fn menu_selection_id(msg_id: &str) -> egui::Id {
+    egui::Id::unique("menu_selection").with(msg_id)
 }
 
 /// What can be done with a group member from their message (#136).
@@ -2967,6 +3054,10 @@ fn msg_search_bar(ui: &mut Ui, p: &Palette, state: &mut State, session: &Session
 
 /// Room under a failed bubble for its "Not sent · Retry" line.
 const FAILED_FOOT: f32 = 22.0;
+/// Room under a bubble for its reactions pill, which also overlaps its
+/// bottom edge (#212).
+const REACTION_FOOT: f32 = 20.0;
+const REACTION_OVERLAP: f32 = 6.0;
 
 /// "Not sent · Retry" under a failed bubble, its right edge at `right_top`
 /// (Pego `Status pesan keluar` · Gagal). True when it was clicked.
@@ -3026,7 +3117,7 @@ fn on_message_event(event: MsgEvent, state: &mut State, session: &SessionView, c
             }
         }
         // Handled inline where the menu is shown.
-        MsgEvent::Menu(MsgAction::Copy, _) => {}
+        MsgEvent::Menu(MsgAction::Copy | MsgAction::CopySelection(_), _) => {}
         MsgEvent::Menu(MsgAction::Forward, msg_id) => {
             let ready = |m: &&ChatMsg| m.forwardable() || m.forwardable_media() == Some(true);
             if let Some(m) = chat.messages.iter().find(|m| m.id == msg_id).filter(ready) {
@@ -3045,6 +3136,9 @@ fn on_message_event(event: MsgEvent, state: &mut State, session: &SessionView, c
         }
         MsgEvent::Menu(MsgAction::Pin(length), msg_id) => {
             commands.push(Command::Pin { id: session.id.clone(), chat: chat.jid.clone(), msg_id, pinned: true, length });
+        }
+        MsgEvent::Menu(MsgAction::React(emoji), msg_id) => {
+            commands.push(Command::React { id: session.id.clone(), chat: chat.jid.clone(), msg_id, emoji });
         }
         MsgEvent::Menu(MsgAction::Unpin, msg_id) => {
             commands.push(Command::Pin { id: session.id.clone(), chat: chat.jid.clone(), msg_id, pinned: false, length: PinLength::Days7 });
@@ -3223,9 +3317,58 @@ fn pinned_bar(ui: &mut Ui, p: &Palette, chat: &Chat) {
     ui.add_space(4.0);
 }
 
+/// The emoji offered first for a reaction, as on WhatsApp.
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+/// More emoji behind "+" in the reactions row.
+const MORE_REACTIONS: &str = "😀 😁 🤣 😊 😍 🥰 😘 😎 🤩 🥳 🤔 🤗 🤭 😅 😬 🙄 😴 🥺 😭 😡 🤯 😱 🤝 👏 🙌 👌 ✌️ 🤞 💪 👀 🔥 ✨ 🎉 💯 ✅ ❌ 💔 💙 💚 🌹";
+
+/// The reactions row at the top of the message menu (#212): the quick emoji
+/// and "+" for more; picking the emoji we reacted with takes it back.
+fn reaction_row(ui: &mut Ui, m: &ChatMsg) -> Option<MsgAction> {
+    let p = theme::palette(ui.ctx());
+    let ours = m.shown_reactions().find(|r| r.from_me).map(|r| r.emoji.clone());
+    let mut picked: Option<String> = None;
+    let mut cell = |ui: &mut Ui, e: &str, size: f32| {
+        let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+        let chosen = ours.as_deref() == Some(e);
+        if chosen || response.hovered() {
+            ui.painter().rect_filled(rect, size / 2.0, if chosen { p.selected } else { p.raised });
+        }
+        widgets::paint_text(ui, rect, e, fonts::ui(size * 0.62, Weight::Regular), p.text, Align::Center);
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            picked = Some(if chosen { String::new() } else { e.to_owned() });
+        }
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for e in QUICK_REACTIONS {
+            cell(ui, e, 32.0);
+        }
+        ui.menu_button("+", |ui| {
+            let list: Vec<&str> = MORE_REACTIONS.split(' ').collect();
+            for row in list.chunks(8) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for e in row {
+                        cell(ui, e, 32.0);
+                    }
+                });
+            }
+        })
+        .response
+        .on_hover_text(tr("More reactions", "Reaksi lain"));
+    });
+    picked.map(MsgAction::React)
+}
+
 /// Right-click / long-press menu of a message bubble; returns the chosen action.
 fn message_menu(ui: &mut Ui, m: &ChatMsg, pinned: bool, group: bool) -> Option<MsgAction> {
     let mut action = None;
+    // A message that went out or came in can take a reaction (#212).
+    if !m.id.starts_with("local-") && !matches!(m.status, Delivery::Queued | Delivery::Failed(_)) {
+        action = reaction_row(ui, m);
+        ui.separator();
+    }
     if matches!(m.status, Delivery::Failed(_)) && ui.button(tr("Retry", "Kirim ulang")).clicked() {
         action = Some(MsgAction::Retry);
     }
@@ -3250,6 +3393,12 @@ fn message_menu(ui: &mut Ui, m: &ChatMsg, pinned: bool, group: bool) -> Option<M
         }
         None if m.forwardable() && ui.button(tr("Forward", "Teruskan")).clicked() => action = Some(MsgAction::Forward),
         None => {}
+    }
+    // What was selected when the menu opened, else the whole text (#11).
+    if let Some(selected) = ui.data(|d| d.get_temp::<String>(menu_selection_id(&m.id)))
+        && ui.button(tr("Copy selection", "Salin pilihan")).clicked()
+    {
+        action = Some(MsgAction::CopySelection(selected));
     }
     // Media without a caption has nothing to copy.
     if !caption(m).is_empty() && ui.button(tr("Copy", "Salin")).clicked() {
@@ -3330,6 +3479,9 @@ fn messages(
         start = start.min(index.saturating_sub(10));
     }
     let shown: &[ChatMsg] = &chat.messages[start..];
+    if ui.ctx().plugin_opt::<KeepSelection>().is_none() {
+        ui.ctx().add_plugin(KeepSelection::default());
+    }
     let mut clicked = None;
     let now = time::now();
     // Set by the pinned bar: scroll to this message, then flash it for a moment.
@@ -3366,8 +3518,10 @@ fn messages(
         /// Space above the bubble that starts a new run.
         lead: f32,
         size: egui::Vec2,
-        /// Room under the bubble for "Not sent · Retry" (Pego: failed).
+        /// Room under the bubble for "Not sent · Retry" (Pego: failed) and the reactions.
         foot: f32,
+        /// The reactions pill (#212) and who reacted with what, for its tooltip.
+        reactions: Option<(std::sync::Arc<egui::Galley>, String)>,
     }
     enum Item<'a> {
         Day(String),
@@ -3449,8 +3603,9 @@ fn messages(
             text_size.x.max(meta.size().x + if tick.is_some() { 20.0 } else { 0.0 }).max(media_space.x).max(link_space.x).max(quote_space.x).max(head_space.x) + 28.0,
             head_space.y + quote_space.y + link_space.y + media_space.y + text_size.y + meta.size().y + 20.0,
         );
-        let foot = if matches!(m.status, Delivery::Failed(_)) { FAILED_FOOT } else { 0.0 };
-        items.push(Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot }));
+        let reactions = reactions_pill(ui, p, book, m);
+        let foot = if matches!(m.status, Delivery::Failed(_)) { FAILED_FOOT } else { 0.0 } + if reactions.is_some() { REACTION_FOOT } else { 0.0 };
+        items.push(Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot, reactions }));
     }
     if let Some(label) = typing {
         let typing_word = tr("typing…", "mengetik…");
@@ -3546,7 +3701,7 @@ fn messages(
                         painter.galley(pos2(cx - w / 2.0, cy - galley.size().y / 2.0), galley, color);
                         y += DIVIDER;
                     }
-                    Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot }) => {
+                    Item::Bubble(Bubble { m, media, link, text, tick, quote, meta, head, lead, size, foot, reactions }) => {
                         y += lead;
                         // A failed message is drawn faded (Pego: 70%).
                         let failed = matches!(m.status, Delivery::Failed(_));
@@ -3574,11 +3729,26 @@ fn messages(
                         let mut action = None;
                         // A deleted message has nothing left to reply to, copy, forward or pin.
                         if !m.deleted {
+                            // A right-click on text with a selection in it keeps that selection for the menu (#11).
+                            if ui.input(|i| i.pointer.secondary_released()) && ui.rect_contains_pointer(rect) {
+                                let selected = kept_selection(ui.ctx()).filter(|s| text.as_ref().is_some_and(|g| g.text().contains(s.as_str())));
+                                ui.data_mut(|d| {
+                                    if let Some(s) = selected {
+                                        d.insert_temp(menu_selection_id(&m.id), s);
+                                    } else {
+                                        d.remove_temp::<String>(menu_selection_id(&m.id));
+                                    }
+                                });
+                            }
                             // A right-click anywhere on the bubble, also on what takes clicks of its own
                             // above it (a photo, a voice note, the text), opens the menu (#182).
                             bubble.container_context_menu(|ui| action = message_menu(ui, m, chat.is_pinned(&m.id, now), group));
                             // The same menu from a ⋯ beside the bubble, for a plain click (#3).
                             if let Some(picked) = more_button(ui, &p, rect, m).and_then(|btn| {
+                                // A left click on ⋯ ends any selection: the menu copies the whole text.
+                                if btn.clicked() {
+                                    ui.data_mut(|d| d.remove_temp::<String>(menu_selection_id(&m.id)));
+                                }
                                 let mut picked = None;
                                 egui::Popup::menu(&btn).show(|ui| picked = message_menu(ui, m, chat.is_pinned(&m.id, now), group));
                                 picked
@@ -3695,6 +3865,7 @@ fn messages(
                         // "Salin" copies the whole caption; egui does not expose the label selection, Cmd/Ctrl+C copies a partial one.
                         match action {
                             Some(MsgAction::Copy) => ui.ctx().copy_text(caption(m)),
+                            Some(MsgAction::CopySelection(selected)) => ui.ctx().copy_text(selected),
                             Some(action) => clicked = Some(MsgEvent::Menu(action, m.id.clone())),
                             None => {}
                         }
@@ -3705,6 +3876,19 @@ fn messages(
                             icons::paint(ui, mark, icon, 15.0, tint);
                             ui.interact(mark, ui.scope_id().with(("tick", &m.id)), Sense::hover()).on_hover_text(delivery_label(&m.status));
                         }
+                        // The reactions pill sits on the bubble's bottom edge, on the side
+                        // the bubble starts from (#212).
+                        let react_h = if let Some((galley, who)) = reactions {
+                            let pill_size = vec2(galley.size().x + 16.0, REACTION_FOOT + REACTION_OVERLAP - 2.0);
+                            let x = if m.from_me { rect.right() - 10.0 - pill_size.x } else { rect.left() + 10.0 };
+                            let pill = Rect::from_min_size(pos2(x, rect.bottom() - REACTION_OVERLAP), pill_size);
+                            painter.rect(pill, pill_size.y / 2.0, p.raised, Stroke::new(1.0, p.border), StrokeKind::Inside);
+                            painter.galley(pill.center() - galley.size() / 2.0, galley, p.text);
+                            ui.interact(pill, ui.scope_id().with(("reactions", &m.id)), Sense::hover()).on_hover_text(who);
+                            REACTION_FOOT
+                        } else {
+                            0.0
+                        };
                         if failed {
                             ui.set_opacity(opacity);
                             painter.set_opacity(opacity);
@@ -3712,7 +3896,7 @@ fn messages(
                         if let Delivery::Failed(reason) = &m.status {
                             let why = crate::trf!("Failed to send: {reason}", "Gagal terkirim: {reason}");
                             ui.interact(rect, ui.scope_id().with(("failed", &m.id)), Sense::hover()).on_hover_text(&why);
-                            if retry_link(ui, p, pos2(rect.right(), rect.bottom() + 4.0), &m.id, &why) {
+                            if retry_link(ui, p, pos2(rect.right(), rect.bottom() + 4.0 + react_h), &m.id, &why) {
                                 clicked = Some(MsgEvent::Menu(MsgAction::Retry, m.id.clone()));
                             }
                         }
@@ -6420,6 +6604,7 @@ mod photo_album_tests {
             forwarded: false,
             deleted,
             edited: false,
+            reactions: Vec::new(),
             link: None,
         };
         let messages = vec![
@@ -6459,6 +6644,7 @@ mod quote_jump_tests {
             forwarded: false,
             deleted: false,
             edited: false,
+            reactions: Vec::new(),
             link: None,
         };
         let chat = Chat { jid: "628111@s.whatsapp.net".to_owned(), unread: 0, messages: vec![msg("A1"), msg("A2"), msg("A3")], done_at: None, archived: false, pins: Vec::new(), muted_until: None, pinned_at: None };
