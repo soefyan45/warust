@@ -233,6 +233,7 @@ No API key. `200 {"ok": true, "version": "0.1.11"}`.
   "device_name": "Warust",
   "device_type": "desktop",
   "phone": "+62 812-****-4410",
+  "phone_full": "6281212344410",
   "status": "connected",
   "detail": null,
   "has_qr": false,
@@ -244,7 +245,9 @@ No API key. `200 {"ok": true, "version": "0.1.11"}`.
 }
 ```
 
-- `phone` is masked; `null` until the number is linked.
+- `phone` is masked, the way the app shows it; `phone_full` is the whole number, digits only, for
+  an integration that has to check which number was linked. Both are `null` until the number is
+  linked.
 - `status`: `starting`, `pairing` (waiting for the QR or the code), `connected`, `reconnecting`,
   `logged_out` (unlinked from the phone: pair again), `banned`, `replaced` (opened elsewhere),
   `locked` (another warust uses the same data), `failed`. `detail` explains `banned` and `failed`.
@@ -261,8 +264,9 @@ Adds a number and starts pairing. All fields are optional:
 | `device_name` | `Warust` | How it shows in the phone's **Linked devices** |
 | `device_type` | `desktop` | `desktop`, `chrome`, `firefox`, `safari` or `edge` |
 
-`201 {"id", "name", "device_name", "device_type", "status": "starting", "next"}`. Errors:
-`invalid_device_name`, `invalid_device_type`.
+`201 {"id", "name", "device_name", "device_type", "status": "starting", "next"}`. The `id` works
+with every other endpoint as soon as this answers. Errors: `invalid_device_name`,
+`invalid_device_type`.
 
 #### `PATCH /sessions/{id}`
 
@@ -576,8 +580,9 @@ GET /healthz
 GET /sessions
   200 {"sessions": [Session, ...]}
   Session = {"id", "name", "device_name", "device_type", "phone" (masked, null until
-  linked), "status", "detail", "has_qr", "pair_code", "queue" (messages waiting to
-  send), "incoming_today", "sent_today", "webhook_url"}
+  linked), "phone_full" (digits only, e.g. "6281212344410", null until linked),
+  "status", "detail", "has_qr", "pair_code", "queue" (messages waiting to send),
+  "incoming_today", "sent_today", "webhook_url"}
   status: starting | pairing | connected | reconnecting | logged_out | banned |
   replaced | locked | failed. "detail" explains banned and failed.
 
@@ -588,6 +593,7 @@ POST /sessions
   Body (all optional): {"name": "Sales", "device_name": "Warust",
   "device_type": "desktop" | "chrome" | "firefox" | "safari" | "edge"}
   201 {"id", "name", "device_name", "device_type", "status": "starting", "next"}
+  The id works with every other endpoint as soon as this answers.
 
 PATCH /sessions/{id}
   Body {"name": "New name"}. 200 {"id", "name"}
