@@ -198,7 +198,8 @@ mod tests {
 
     /// The fenced block under the README's "Copy for LLM" heading.
     fn readme_block() -> String {
-        let readme = include_str!("../../README.md");
+        // A Windows checkout may turn the README's line endings into CRLF.
+        let readme = include_str!("../../README.md").replace("\r\n", "\n");
         let section = readme.split("\n## Copy for LLM\n").nth(1).expect("README has a ## Copy for LLM section");
         let start = section.find("```text\n").expect("the section has a ```text block") + "```text\n".len();
         let end = section[start..].find("\n```").expect("the block is closed");
