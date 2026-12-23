@@ -11,6 +11,7 @@ pub mod update;
 pub mod movie;
 mod avatars;
 pub mod link;
+pub mod llm_spec;
 mod media;
 mod notify;
 mod registry;

@@ -207,6 +207,21 @@ fn api_tab(ui: &mut Ui, p: &Palette, state: &mut State, api: &ApiState) {
                     p.muted,
                 ));
             });
+            ui.horizontal(|ui| {
+                if widgets::button(ui, Some("copy"), tr("Copy for LLM", "Salin untuk LLM"), Kind::Secondary).clicked() {
+                    let port = address.rsplit(':').next().unwrap_or_default();
+                    copy(ui, state, &crate::backend::llm_spec::for_port(port), tr("API spec for LLM", "Spesifikasi API untuk LLM"));
+                }
+                ui.label(rich(
+                    tr(
+                        "The whole REST API and webhook as one text to paste into Claude, ChatGPT, … The API key stays <API key>.",
+                        "Seluruh REST API dan webhook dalam satu teks untuk ditempel ke Claude, ChatGPT, … API key tetap <API key>.",
+                    ),
+                    12.0,
+                    Weight::Regular,
+                    p.muted,
+                ));
+            });
         },
     );
 }
