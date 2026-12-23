@@ -121,3 +121,9 @@ opt-level = 3
 [profile.release]
 # Smaller downloads: no symbol tables in the shipped binary.
 strip = true
+
+[patch.crates-io]
+# arboard 3.7.0 with one fix: on X11 it advertised the `text/plain` text
+# targets but refused them, so text copied in warust pasted as nothing into
+# Chromium browsers on Linux (#216). See vendor/arboard/WARUST-PATCH.md.
+arboard = { path = "vendor/arboard" }
