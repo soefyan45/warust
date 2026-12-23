@@ -8,6 +8,9 @@ the Apache 2.0 or the MIT license at the licensee's choice. The terms
 and conditions of the chosen license apply to this file.
 */
 #![warn(unreachable_pub)]
+// warust patch: no warnings from upstream code, as with `--cap-lints` for a
+// crates.io dependency. It also beats CI's `-D warnings` (soefyan45/warust#216).
+#![allow(warnings)]
 
 mod common;
 use std::{

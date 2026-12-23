@@ -12,5 +12,7 @@ used through `[patch.crates-io]` in warust's `Cargo.toml`. One change:
 Drop this folder and the `[patch.crates-io]` entry once an arboard release
 serves those targets itself.
 
-`Cargo.toml` also allows the `deprecated` lint: upstream's `image::io::Reader`
-warnings were hidden while arboard came from crates.io.
+`src/lib.rs` also has `#![allow(warnings)]`: Cargo hides warnings of a
+crates.io dependency (`--cap-lints`) but not of a path dependency, and CI
+builds with `-D warnings`, so upstream's own warnings (deprecated `image`
+calls, unneeded `unsafe` blocks on macOS) would fail the build.

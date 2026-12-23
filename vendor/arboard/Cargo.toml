@@ -179,8 +179,3 @@ features = [
     "Win32_System_Ole",
     "Win32_UI_Shell",
 ]
-
-# warust: keep upstream's own `deprecated` warnings out of warust's build
-# output, as they were while arboard came from crates.io.
-[lints.rust]
-deprecated = "allow"
