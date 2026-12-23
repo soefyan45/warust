@@ -812,8 +812,11 @@ impl Updater {
 
     fn insert(&self, view: SessionView) {
         if let Ok(mut shared) = self.shared.lock() {
-            shared.sessions.retain(|s| s.id != view.id);
-            shared.sessions.push(view);
+            // The REST API lists a new number before `Add` runs: keep its place.
+            match shared.sessions.iter_mut().find(|s| s.id == view.id) {
+                Some(listed) => *listed = view,
+                None => shared.sessions.push(view),
+            }
         }
         self.ctx.request_repaint();
     }

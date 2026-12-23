@@ -128,6 +128,8 @@ fn session_json(view: &SessionView, shared_webhook: Option<&str>) -> Value {
         "device_name": view.device.name,
         "device_type": view.device.kind.code(),
         "phone": view.phone,
+        // API only: the UI shows the masked one.
+        "phone_full": view.own_number,
         "status": status,
         "detail": detail,
         "has_qr": view.qr.is_some(),
@@ -175,14 +177,6 @@ struct CreateSession {
 }
 
 async fn create_session(_: Authed, State(context): State<Context>, body: Option<Json<CreateSession>>) -> Answer {
-    let (count, mut id) = {
-        let shared = context.shared.lock().map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", "state"))?;
-        (shared.sessions.len(), Backend::new_id())
-    };
-    // Ids are per second; never reuse one.
-    while context.shared.lock().is_ok_and(|s| s.sessions.iter().any(|v| v.id == id)) {
-        id.push('b');
-    }
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let mut device = super::Device::default();
     if let Some(raw) = body.device_name.as_deref() {
@@ -192,12 +186,33 @@ async fn create_session(_: Authed, State(context): State<Context>, body: Option<
         device.kind = super::DeviceKind::parse(code)
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid_device_type", "device_type must be desktop, chrome, firefox, safari or edge"))?;
     }
-    let name = body
-        .name
-        .map(|n| n.trim().to_owned())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| crate::trf!("Number {}", "Nomor {}", count + 1));
-    send(&context, Command::Add { id: id.clone(), name: name.clone(), device: device.clone() })?;
+    // The number goes into the snapshot here, under the lock that picks its id:
+    // the other endpoints know the id as soon as this answers, and two requests
+    // in one second cannot get the same one. The backend replaces the view when
+    // it runs `Add`, which may be a while if it is busy starting another number.
+    let (id, name) = {
+        let mut shared = context.shared.lock().map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", "state"))?;
+        let mut id = Backend::new_id();
+        // Ids are per second; never reuse one.
+        while shared.sessions.iter().any(|v| v.id == id) {
+            id.push('b');
+        }
+        let name = body
+            .name
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| crate::trf!("Number {}", "Nomor {}", shared.sessions.len() + 1));
+        let mut view = SessionView::new(&id, &name);
+        view.device = device.clone();
+        shared.sessions.push(view);
+        (id, name)
+    };
+    if let Err(stopped) = send(&context, Command::Add { id: id.clone(), name: name.clone(), device: device.clone() }) {
+        if let Ok(mut shared) = context.shared.lock() {
+            shared.sessions.retain(|v| v.id != id);
+        }
+        return Err(stopped);
+    }
     let next = format!("GET /sessions/{id}/qr for the QR, or POST /sessions/{id}/pair-code");
     Ok((StatusCode::CREATED, Json(json!({ "id": id, "name": name, "device_name": device.name, "device_type": device.kind.code(), "status": "starting", "next": next }))).into_response())
 }
@@ -800,7 +815,8 @@ mod tests {
                 r.call()
             }
             _ => {
-                let mut r = agent.post(url).header("Content-Type", "application/json");
+                let r = if method == "PUT" { agent.put(url) } else { agent.post(url) };
+                let mut r = r.header("Content-Type", "application/json");
                 if let Some(a) = &auth {
                     r = r.header("Authorization", a);
                 }
@@ -858,5 +874,77 @@ mod tests {
             }
             _ => panic!("expected an Enqueue command"),
         }
+    }
+
+    /// A new number is known to the other endpoints as soon as `POST /sessions`
+    /// answers, before the backend has run its `Add` (here it never does).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_created_session_is_found_at_once() {
+        let mut shared = Shared::default();
+        let key = shared.settings.api.key.clone();
+        let mut linked = SessionView::new("s1", "Nomor 1");
+        linked.status = Status::Connected;
+        linked.phone = Some("+62 812-****-4410".to_owned());
+        linked.own_number = Some("6281212344410".to_owned());
+        shared.sessions.push(linked);
+        let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(shared));
+        let context = Context { commands, shared: state.clone(), data_dir: std::env::temp_dir() };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(context)).await });
+
+        let results = tokio::task::spawn_blocking(move || {
+            let key = Some(key.as_str());
+            // Two in the same second: the ids must differ.
+            let first = call("POST", &format!("{base}/sessions"), key, Some(r#"{"name":"Sales","device_type":"chrome"}"#));
+            let second = call("POST", &format!("{base}/sessions"), key, None);
+            let (a, b) = (first.1["id"].as_str().unwrap().to_owned(), second.1["id"].as_str().unwrap().to_owned());
+            vec![
+                first,
+                second,
+                call("GET", &format!("{base}/sessions/{a}"), key, None),
+                call("PUT", &format!("{base}/sessions/{a}/webhook"), key, Some(r#"{"url":"https://example.com/hook"}"#)),
+                call("GET", &format!("{base}/sessions/{b}/qr"), key, None),
+                call("GET", &format!("{base}/sessions"), key, None),
+            ]
+        })
+        .await
+        .unwrap();
+        let (a, b) = (results[0].1["id"].as_str().unwrap(), results[1].1["id"].as_str().unwrap());
+        assert_eq!((results[0].0, results[1].0), (201, 201));
+        assert_ne!(a, b);
+        assert_eq!(results[2].0, 200);
+        assert_eq!(results[2].1["name"], "Sales");
+        assert_eq!(results[2].1["device_type"], "chrome");
+        assert_eq!(results[2].1["status"], "starting");
+        assert_eq!(results[2].1["phone_full"], Value::Null);
+        assert_eq!(results[3].0, 200);
+        assert_eq!(results[4].0, 200);
+        assert_eq!(results[4].1["status"], "starting");
+        // The list keeps the order they were added in; the mask stays next to the full number.
+        let list = results[5].1["sessions"].as_array().unwrap();
+        assert_eq!(list.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), ["s1", a, b]);
+        assert_eq!(list[0]["phone"], "+62 812-****-4410");
+        assert_eq!(list[0]["phone_full"], "6281212344410");
+        assert_eq!(list[2]["name"], "Number 3");
+        // The backend still gets both, in order, then the webhook's settings.
+        for id in [a, b] {
+            assert!(matches!(sent.try_recv(), Ok(Command::Add { id: added, .. }) if added == id));
+        }
+        assert!(matches!(sent.try_recv(), Ok(Command::SaveSettings(_))));
+        assert_eq!(state.lock().unwrap().sessions.len(), 3);
+    }
+
+    /// With the backend gone the number is not left in the list.
+    #[tokio::test]
+    async fn a_session_the_backend_cannot_take_is_not_listed() {
+        let (commands, sent) = tokio::sync::mpsc::unbounded_channel();
+        drop(sent);
+        let state = Arc::new(Mutex::new(Shared::default()));
+        let context = Context { commands, shared: state.clone(), data_dir: std::env::temp_dir() };
+        let answer = create_session(Authed, State(context), None).await.unwrap_err();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.lock().unwrap().sessions.is_empty());
     }
 }
