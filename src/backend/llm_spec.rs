@@ -211,9 +211,10 @@ Events and their data:
 - status.received: {"id", "from", "push_name", "text", "timestamp", "media"}
 - session.status: {"status", "detail"} (as in Session)
 - webhook.test: {"message"}, with "session": "test" (the app's Send test button)
-media is null for text, else {"kind", "name", "mime", "size"} with kind image |
-video | audio | document | sticker | location; text then starts with a label
-in brackets, such as "[Gambar]", followed by the caption.
+media is null for text, else {"kind", "name", "mime", "size", "width", "height"}
+with kind image | video | audio | document | sticker | location; width and
+height are pixels, null when the sender gave none; text then starts with a
+label in brackets, such as "[Gambar]", followed by the caption.
 "##;
 
 /// [`SPEC`] for this machine: `port` in the base URL, the key left as a placeholder.

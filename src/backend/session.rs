@@ -1162,6 +1162,18 @@ fn status_colors(message: &wa::Message) -> (Option<u32>, Option<u32>) {
     }
 }
 
+/// The file of a message as the webhook tells of it, from its stored record.
+fn media_summary(media: &Value) -> Value {
+    json!({
+        "kind": media.get("k"),
+        "name": media.get("name"),
+        "mime": media.get("mime"),
+        "size": media.get("size"),
+        "width": media.get("w"),
+        "height": media.get("h"),
+    })
+}
+
 /// A status update: stored apart from the chats, sent to the webhook.
 fn on_status(state: &Updater, id: &str, chats: &Arc<Mutex<Store>>, ctx: &MessageContext) {
     let source = &ctx.info.source;
@@ -1177,9 +1189,7 @@ fn on_status(state: &Updater, id: &str, chats: &Arc<Mutex<Store>>, ctx: &Message
         records.push(store::push_record(&store::bare(&sender), &push_name));
     }
     let media = media::describe(&ctx.message, &media::dir(&state.data_dir, id), &msg_id);
-    let summary = media.as_ref().map(|m| {
-        json!({ "kind": m.get("k"), "name": m.get("name"), "mime": m.get("mime"), "size": m.get("size") })
-    });
+    let summary = media.as_ref().map(media_summary);
     let status = if source.is_from_me { Delivery::Sent } else { Delivery::Received };
     let ts = ctx.info.timestamp.timestamp();
     let record = store::msg_record(store::STATUS_CHAT, &msg_id, source.is_from_me, &sender, &text, ts, &status, false);
@@ -1333,9 +1343,7 @@ fn on_message(
         &status,
         !source.is_from_me,
     );
-    let summary = media.as_ref().map(|m| {
-        json!({ "kind": m.get("k"), "name": m.get("name"), "mime": m.get("mime"), "size": m.get("size") })
-    });
+    let summary = media.as_ref().map(media_summary);
     let mentions = mentions_of(&ctx.message);
     let mentioned = mentions_me(source.is_group, source.is_from_me, &mentions, &own_users(&ctx.client));
     let record = store::with_mentions(record, &mentions, mentioned);
@@ -2612,6 +2620,17 @@ mod webhook_message_tests {
         assert!(message_event(Some(&Book::default()), &typed, true).is_none());
         // An incoming one is told of whatever the book holds.
         assert!(message_event(None, &heard(LID, LID, false, &media), true).is_some());
+    }
+
+    #[test]
+    fn a_file_is_told_of_with_its_size_in_pixels() {
+        let photo = json!({ "k": "image", "mime": "image/jpeg", "size": 1024, "w": 900, "h": 1600, "dl": { "key": "00" } });
+        let told = json!({ "kind": "image", "name": null, "mime": "image/jpeg", "size": 1024, "width": 900, "height": 1600 });
+        // What it is downloaded with stays here.
+        assert_eq!(media_summary(&photo), told);
+        // A document has none.
+        let paper = media_summary(&json!({ "k": "document", "name": "a.pdf", "w": null, "h": null }));
+        assert_eq!((&paper["name"], &paper["width"], &paper["height"]), (&json!("a.pdf"), &Value::Null, &Value::Null));
     }
 
     /// What `known` is read from: a queued send keeps its place in the book
