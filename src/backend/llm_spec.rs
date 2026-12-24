@@ -135,6 +135,21 @@ GET /sessions/{id}/messages/{msg_id}
   status: queued > sent > delivered > read, or failed (reason in "error");
   "received" for an incoming message.
 
+GET /sessions/{id}/messages/{msg_id}/media
+  The file of a message (photo, video, voice note, document, sticker),
+  incoming or written on the phone; msg_id as in message.received and
+  message.sent. 200 with the decrypted file as the body, Content-Type the
+  type the message names (application/octet-stream when it names none; it is
+  the sender's word, not checked) and Content-Length.
+  A file already on disk is served even when the number is not connected.
+  Else warust downloads it first, which needs the number connected and may
+  take a while for a large file; it then keeps the file 3 days for later
+  requests. Requests for the same file share one download.
+  Errors: 404 message_not_found; 404 no_media (text, a location, a deleted
+  message, or nothing to download it with); 409 not_connected; 410 media_gone
+  (WhatsApp no longer keeps it); 413 too_large (over 100 MB); 502
+  download_failed (anything else: ask again later).
+
 POST /sessions/{id}/messages/{msg_id}/forward
   Body {"to": ["628111...", "628222..."], "allow_cold": false, "typing": true},
   1 to 5 recipients. A file forwards only once downloaded in warust.

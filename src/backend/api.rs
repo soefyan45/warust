@@ -70,6 +70,7 @@ fn router(context: Context) -> Router {
         .route("/sessions/{id}/messages/text", post(send_text))
         .route("/sessions/{id}/messages/media", post(send_media))
         .route("/sessions/{id}/messages/{msg_id}", get(get_message))
+        .route("/sessions/{id}/messages/{msg_id}/media", get(get_media))
         .route("/sessions/{id}/messages/{msg_id}/forward", post(forward_message))
         .route("/sessions/{id}/messages/{msg_id}/pin", post(pin_message))
         .route("/sessions/{id}/messages/{msg_id}/react", post(react_message))
@@ -615,6 +616,113 @@ async fn get_message(_: Authed, State(context): State<Context>, Path((id, msg_id
     .into_response())
 }
 
+/// Whether `path` is a file inside `dir`, links and `..` followed.
+fn file_inside(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(path), Ok(dir)) => path.is_file() && path.starts_with(dir),
+        _ => false,
+    }
+}
+
+/// The body of a file, read a piece at a time: a large video is never whole
+/// in memory, however many are asked for at once.
+fn file_response(path: &std::path::Path, mime: Option<&str>) -> Answer {
+    use std::io::Read;
+    let gone = |_| error(StatusCode::NOT_FOUND, "no_media", "The file is no longer on disk; ask again");
+    let mut file = std::fs::File::open(path).map_err(gone)?;
+    let size = file.metadata().map_err(gone)?.len();
+    let (pieces, body) = async_channel::bounded::<std::io::Result<axum::body::Bytes>>(4);
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let mut piece = vec![0u8; 64 * 1024];
+            let sent = match file.read(&mut piece) {
+                Ok(0) => break,
+                Ok(read) => {
+                    piece.truncate(read);
+                    pieces.send_blocking(Ok(piece.into()))
+                }
+                Err(e) => pieces.send_blocking(Err(e)).and(Err(async_channel::SendError(Ok(axum::body::Bytes::new())))),
+            };
+            // A failed read, or nobody reading any more, ends it.
+            if sent.is_err() {
+                break;
+            }
+        }
+    });
+    // What the sender said it is; it is not checked against the content.
+    let mime = mime.and_then(|m| header::HeaderValue::from_str(m.trim()).ok()).filter(|m| !m.is_empty());
+    let mime = mime.unwrap_or(header::HeaderValue::from_static("application/octet-stream"));
+    Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, size)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(axum::body::Body::from_stream(body))
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+}
+
+/// The file of a message (photo, video, voice note, document, sticker),
+/// decrypted. From disk when it is there: downloaded in the app, sent from
+/// here, or fetched for an earlier request. Else it is downloaded now into
+/// the API's own cache, which needs the number connected.
+async fn get_media(_: Authed, State(context): State<Context>, Path((id, msg_id)): Path<(String, String)>) -> Answer {
+    let view = session(&context, &id)?;
+    let book = &view.book;
+    // Only this number's messages are looked at, and the id as the book has
+    // it names the file: nothing of the request's text reaches a path.
+    let real = book.aliases.get(&msg_id).cloned().unwrap_or_else(|| msg_id.clone());
+    let found = book.chats.iter().flat_map(|c| &c.messages).find(|m| m.id == real || m.id == msg_id);
+    let Some(message) = found else {
+        return Err(error(StatusCode::NOT_FOUND, "message_not_found", "Message not found"));
+    };
+    let no_media = || error(StatusCode::NOT_FOUND, "no_media", "This message has no file");
+    let media = message.media.as_ref().filter(|_| !message.deleted).ok_or_else(no_media)?;
+    let mime = media.raw.get("mime").and_then(Value::as_str);
+    let fetched = media::fetched_dir(&context.data_dir, &id);
+    let kept = media::dir(&context.data_dir, &id);
+    let on_disk = media
+        .file
+        .iter()
+        .find(|file| [&kept, &fetched, &context.data_dir.join("uploads")].iter().any(|dir| file_inside(file, dir)))
+        .cloned()
+        .or_else(|| Some(media::file_path(&fetched, &message.id, &media.raw)).filter(|file| file_inside(file, &fetched)));
+    if let Some(file) = on_disk {
+        return file_response(&file, mime);
+    }
+    if media.size.unwrap_or(0) > media::MAX_DOWNLOAD {
+        return Err(media_error(&media::DownloadError::TooLarge));
+    }
+    if media.raw.get("dl").is_none_or(Value::is_null) {
+        return Err(no_media());
+    }
+    if view.status != Status::Connected {
+        return Err(media_error(&media::DownloadError::NotConnected));
+    }
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    send(&context, Command::FetchMedia { id: id.clone(), msg_id: message.id.clone(), reply })?;
+    match answer.await {
+        Ok(Ok(file)) => file_response(&file, mime),
+        Ok(Err(e)) => Err(media_error(&e)),
+        Err(_) => Err(error(StatusCode::SERVICE_UNAVAILABLE, "backend_stopped", "Backend stopped")),
+    }
+}
+
+fn media_error(e: &media::DownloadError) -> Response {
+    use media::DownloadError as E;
+    let (status, code) = match e {
+        E::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+        E::NoData(_) => (StatusCode::NOT_FOUND, "no_media"),
+        E::Gone(_) => (StatusCode::GONE, "media_gone"),
+        E::NotConnected => (StatusCode::CONFLICT, "not_connected"),
+        E::Failed(_) => (StatusCode::BAD_GATEWAY, "download_failed"),
+    };
+    let message = match e {
+        E::Gone(_) => "WhatsApp no longer keeps this file".to_owned(),
+        E::NotConnected => "Number is not connected".to_owned(),
+        other => other.to_string(),
+    };
+    error(status, code, message)
+}
+
 /// WhatsApp forwards to at most this many chats at once.
 const MAX_FORWARD_TARGETS: usize = 5;
 
@@ -972,6 +1080,178 @@ mod tests {
         state.lock().unwrap().sessions[0].qr = None;
         let scanned = read(context).await;
         assert_eq!((&scanned["qr"], &scanned["qr_expires_in"]), (&Value::Null, &Value::Null));
+    }
+
+    /// A data folder of its own, and a number in it with these chat records.
+    fn number_with(dir: &std::path::Path, id: &str, status: Status, records: &[Value]) -> SessionView {
+        let mut book = Book::default();
+        for record in records {
+            book.apply(record);
+        }
+        let mut view = SessionView::new(id, id);
+        view.status = status;
+        view.book = Arc::new(book);
+        std::fs::create_dir_all(media::fetched_dir(dir, id)).unwrap();
+        std::fs::create_dir_all(media::dir(dir, id)).unwrap();
+        view
+    }
+
+    const CHAT: &str = "628123456789@s.whatsapp.net";
+
+    fn message(id: &str, media: Option<Value>) -> Value {
+        store::with_media(store::msg_record(CHAT, id, false, CHAT, "halo", 1_766_540_000, &store::Delivery::Received, true), media)
+    }
+
+    /// A received file that can still be downloaded.
+    fn remote(kind: &str, mime: &str, size: u64, name: Option<&str>) -> Value {
+        json!({ "k": kind, "mime": mime, "size": size, "name": name, "dl": { "p": "/v/t62/x", "key": "00", "enc": "00", "sha": "00" } })
+    }
+
+    fn fetch_raw(url: &str, key: Option<&str>) -> (u16, Option<String>, Option<String>, Vec<u8>) {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut request = agent.get(url);
+        if let Some(key) = key {
+            request = request.header("Authorization", &format!("Bearer {key}"));
+        }
+        let mut response = request.call().unwrap();
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let (kind, length) = (header("content-type"), header("content-length"));
+        (response.status().as_u16(), kind, length, response.body_mut().read_to_vec().unwrap_or_default())
+    }
+
+    /// What is on disk is served as it is, to a number that is not even
+    /// connected; nothing else of the data folder or of another number is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn media_is_served_from_disk_and_from_this_number_only() {
+        let dir = std::env::temp_dir().join(format!("warust-api-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), b"secret").unwrap();
+        // Larger than one piece of the body, so it arrives in several.
+        let photo: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let kept_file = media::dir(&dir, "s1").join("DOC1-a.pdf");
+        let outside = json!({ "k": "document", "name": "settings.json", "file": dir.join("settings.json").to_string_lossy() });
+        let s1 = number_with(&dir, "s1", Status::Reconnecting, &[
+            message("IMG1", Some(remote("image", "image/jpeg", photo.len() as u64, None))),
+            message("DOC1", Some(json!({ "k": "document", "name": "a.pdf", "file": kept_file.to_string_lossy() }))),
+            message("TXT1", None),
+            message("OUT1", Some(outside)),
+            message("NEW1", Some(remote("document", "application/pdf", 10, Some("../../settings.json")))),
+            message("BIG1", Some(remote("video", "video/mp4", media::MAX_DOWNLOAD + 1, None))),
+            message("ODD1", Some(remote("image", "image/jpeg\r\nX-Injected: 1", 3, None))),
+        ]);
+        let s2 = number_with(&dir, "s2", Status::Reconnecting, &[message("IMG2", Some(remote("image", "image/png", 3, None)))]);
+        std::fs::write(media::fetched_dir(&dir, "s1").join("IMG1.jpg"), &photo).unwrap();
+        std::fs::write(media::fetched_dir(&dir, "s1").join("ODD1.jpg"), b"odd").unwrap();
+        std::fs::write(&kept_file, b"%PDF").unwrap();
+        std::fs::write(media::fetched_dir(&dir, "s2").join("IMG2.jpg"), b"two").unwrap();
+
+        let mut shared = Shared::default();
+        let key = shared.settings.api.key.clone();
+        shared.sessions.extend([s1, s2]);
+        let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let context = Context { commands, shared: Arc::new(Mutex::new(shared)), data_dir: dir.clone() };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(context)).await });
+
+        let photo_len = photo.len().to_string();
+        tokio::task::spawn_blocking(move || {
+            let key = Some(key.as_str());
+            let media_of = |session: &str, id: &str| format!("{base}/sessions/{session}/messages/{id}/media");
+            let code_of = |session: &str, id: &str| {
+                let (status, body) = call("GET", &media_of(session, id), key, None);
+                (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
+            };
+            // Fetched for an earlier request: the whole file, with what the message said it is.
+            let (status, kind, length, body) = fetch_raw(&media_of("s1", "IMG1"), key);
+            assert_eq!((status, kind.as_deref(), length.as_deref()), (200, Some("image/jpeg"), Some(photo_len.as_str())));
+            assert!(body == photo);
+            // Downloaded in the app; no type known.
+            let (status, kind, length, body) = fetch_raw(&media_of("s1", "DOC1"), key);
+            assert_eq!((status, kind.as_deref(), length.as_deref(), body.as_slice()), (200, Some("application/octet-stream"), Some("4"), &b"%PDF"[..]));
+            // A type that is not a header value is not passed on.
+            let (status, kind, _, body) = fetch_raw(&media_of("s1", "ODD1"), key);
+            assert_eq!((status, kind.as_deref(), body.as_slice()), (200, Some("application/octet-stream"), &b"odd"[..]));
+
+            assert_eq!(code_of("s1", "TXT1"), (404, "no_media".to_owned()));
+            assert_eq!(code_of("s1", "NOPE"), (404, "message_not_found".to_owned()));
+            assert_eq!(code_of("s9", "IMG1"), (404, "session_not_found".to_owned()));
+            assert_eq!(fetch_raw(&media_of("s1", "IMG1"), None).0, 401);
+            // Ids that are paths or pieces of one name no message.
+            for id in ["..%2F..%2Fsettings.json", "%2E%2E", "IMG1.jpg", "IMG1%00", "..%2Fs2%2FIMG2", "%2Fetc%2Fpasswd", "IMG1%2F..%2FIMG1"] {
+                let (status, _, _, body) = fetch_raw(&media_of("s1", id), key);
+                assert!(status == 404 || status == 400, "{id}: {status}");
+                assert!(!body.windows(6).any(|w| w == b"secret") && body != b"two", "{id}");
+            }
+            // Another number's message is not this number's.
+            assert_eq!(code_of("s1", "IMG2"), (404, "message_not_found".to_owned()));
+            assert_eq!(fetch_raw(&media_of("s2", "IMG2"), key).3, b"two");
+            // A file a message points at outside the media folders is not handed out.
+            assert_eq!(code_of("s1", "OUT1"), (404, "no_media".to_owned()));
+            // To download, the number must be connected; a name cannot move the file.
+            assert_eq!(code_of("s1", "NEW1"), (409, "not_connected".to_owned()));
+            assert_eq!(code_of("s1", "BIG1"), (413, "too_large".to_owned()));
+        })
+        .await
+        .unwrap();
+        // None of it reached the backend.
+        assert!(sent.try_recv().is_err());
+        assert!(media::file_path(&media::fetched_dir(&dir, "s1"), "NEW1", &remote("document", "", 1, Some("../../settings.json"))).starts_with(media::fetched_dir(&dir, "s1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that is not on disk is asked of the backend, by the id the book
+    /// has, and its answer decides the status.
+    #[tokio::test]
+    async fn media_not_on_disk_is_asked_of_the_backend() {
+        use media::DownloadError as E;
+        let dir = std::env::temp_dir().join(format!("warust-api-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let view = number_with(&dir, "s1", Status::Connected, &[message("IMG1", Some(remote("image", "image/jpeg", 3, None)))]);
+        let mut shared = Shared::default();
+        shared.sessions.push(view);
+        let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let context = Context { commands, shared: Arc::new(Mutex::new(shared)), data_dir: dir.clone() };
+        let fetched = media::fetched_dir(&dir, "s1").join("IMG1.jpg");
+
+        let answers = [
+            (Err(E::Gone("x".to_owned())), 410, "media_gone"),
+            (Err(E::Failed("x".to_owned())), 502, "download_failed"),
+            (Err(E::NoData("x".to_owned())), 404, "no_media"),
+            (Err(E::NotConnected), 409, "not_connected"),
+            (Err(E::TooLarge), 413, "too_large"),
+            (Ok(fetched.clone()), 200, ""),
+        ];
+        for (answer, status, code) in answers {
+            let asked = get_media(Authed, State(context.clone()), Path(("s1".to_owned(), "IMG1".to_owned())));
+            let backend = async {
+                let Some(Command::FetchMedia { id, msg_id, reply }) = sent.recv().await else { panic!("no fetch asked") };
+                assert_eq!((id.as_str(), msg_id.as_str()), ("s1", "IMG1"));
+                if answer.is_ok() {
+                    std::fs::write(&fetched, b"jpg").unwrap();
+                }
+                let _ = reply.send(answer);
+            };
+            let (response, ()) = tokio::join!(asked, backend);
+            let response = response.unwrap_or_else(|e| e);
+            assert_eq!(response.status().as_u16(), status);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            match code {
+                "" => assert_eq!(&bytes[..], b"jpg"),
+                code => assert_eq!(whatsapp_rust::serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"], code),
+            }
+        }
+        // On disk now: served without asking again.
+        let again = get_media(Authed, State(context.clone()), Path(("s1".to_owned(), "IMG1".to_owned()))).await.unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+        assert!(sent.try_recv().is_err());
+        // A backend that is gone is said so.
+        drop(sent);
+        std::fs::remove_file(&fetched).unwrap();
+        let stopped = get_media(Authed, State(context), Path(("s1".to_owned(), "IMG1".to_owned()))).await.unwrap_err();
+        assert_eq!(stopped.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With the backend gone the number is not left in the list.

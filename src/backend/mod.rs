@@ -431,6 +431,9 @@ pub enum Command {
     /// Fetch a video into the stream cache to play it, without keeping it
     /// with the number's files (#167).
     Stream { id: String, msg_id: String },
+    /// Fetch a received file for the REST API into its own cache and answer
+    /// with where it is. The API asks only for what is not on disk yet.
+    FetchMedia { id: String, msg_id: String, reply: tokio::sync::oneshot::Sender<media::Fetched> },
     /// Send a message that failed again (#70).
     Retry { id: String, msg_id: String },
     /// Send the "seen" receipt for a status update shown in the viewer.
@@ -900,6 +903,20 @@ async fn run(
     let mut registry = Registry::load(&data_dir);
     // Videos played last time without keeping them are not kept (#167).
     let _ = std::fs::remove_dir_all(media::stream_dir(&data_dir));
+    // Files the REST API fetched go after a few days: now, then every hour.
+    let fetches = media::Fetches::default();
+    let fetched = media::fetched_root(&data_dir);
+    let sweeper = tokio::spawn(async move {
+        let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
+        loop {
+            hourly.tick().await;
+            let root = fetched.clone();
+            match tokio::task::spawn_blocking(move || media::sweep_fetched(&root, media::FETCHED_KEEP)).await {
+                Ok(0) | Err(_) => {}
+                Ok(removed) => log::info!("removed {removed} files fetched for the API more than {} days ago", media::FETCHED_KEEP.as_secs() / 86_400),
+            }
+        }
+    });
     let mut running: HashMap<String, Running> = HashMap::new();
     let mut stores: HashMap<String, Arc<Mutex<Store>>> = HashMap::new();
     // Dev aid: WARUST_OFFLINE=1 shows the saved chats without connecting.
@@ -1066,6 +1083,7 @@ async fn run(
                 registry.remove(&id);
                 stores.remove(&id);
                 let _ = std::fs::remove_file(Store::path(&data_dir, &id));
+                let _ = std::fs::remove_dir_all(media::fetched_dir(&data_dir, &id));
                 state.remove(&id);
                 // Its own wallpaper and the picture copied for it go too (#60).
                 let mut settings = (*state.settings()).clone();
@@ -1204,6 +1222,25 @@ async fn run(
                     let _ = std::fs::remove_file(&path);
                 }
             },
+            Command::FetchMedia { id, msg_id, reply } => {
+                let media = state.book(&id).and_then(|book| book.media_of(&msg_id).map(|m| m.raw.clone()));
+                match (running.get(&id), media) {
+                    (Some(r), Some(media)) if state.connected(&id) => {
+                        let dir = media::fetched_dir(&data_dir, &id);
+                        let size = media.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+                        let client = r.client();
+                        fetches.fetch(media::file_path(&dir, &msg_id, &media), size, reply, async move {
+                            let fetched = media::download(&client, &media, &dir, &msg_id).await;
+                            if let Err(e) = &fetched {
+                                log::warn!("session {id}: fetching the file of {msg_id} for the API failed: {e}");
+                            }
+                            fetched
+                        });
+                    }
+                    (_, None) => drop(reply.send(Err(media::DownloadError::NoData("This message has no file".to_owned())))),
+                    _ => drop(reply.send(Err(media::DownloadError::NotConnected))),
+                }
+            }
             Command::Download { msg_id, .. } | Command::Stream { msg_id, .. } if state.downloading(&msg_id) => {}
             Command::Stream { id, msg_id } => {
                 let media = state.book(&id).and_then(|book| book.media_of(&msg_id).map(|m| m.raw.clone()));
@@ -1458,6 +1495,7 @@ async fn run(
             }
         }
     }
+    sweeper.abort();
 }
 
 #[cfg(test)]

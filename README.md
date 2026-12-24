@@ -214,6 +214,7 @@ curl -s "${H[@]}" $API/sessions/s1762591234/messages/api-1762591300123456789
 | [`POST /sessions/{id}/messages/text`](#post-sessionsidmessagestext) | Send a text, or a reply |
 | [`POST /sessions/{id}/messages/media`](#post-sessionsidmessagesmedia) | Send a photo, video, document or sticker |
 | [`GET /sessions/{id}/messages/{msg_id}`](#get-sessionsidmessagesmsg_id) | One message and its delivery status |
+| [`GET /sessions/{id}/messages/{msg_id}/media`](#get-sessionsidmessagesmsg_idmedia) | The file of a message: photo, video, voice note, document, sticker |
 | [`POST /sessions/{id}/messages/{msg_id}/forward`](#post-sessionsidmessagesmsg_idforward) | Forward a message to 1-5 chats |
 | [`POST /sessions/{id}/messages/{msg_id}/pin`](#post-sessionsidmessagesmsg_idpin) | Pin or unpin a message |
 | [`POST /sessions/{id}/messages/{msg_id}/react`](#post-sessionsidmessagesmsg_idreact) | React to a message, or take the reaction back |
@@ -388,6 +389,34 @@ Errors: `no_file`, `file_not_found`, `fetch_failed` (502), `too_large` (413), an
 Once sent, `id` is the WhatsApp id and `local_id` the `api-…` one; both keep working. `status`:
 `queued` → `sent` → `delivered` → `read`, or `failed` with the reason in `error`; an incoming
 message is `received`.
+
+#### `GET /sessions/{id}/messages/{msg_id}/media`
+
+The file of a message (photo, video, voice note, document or sticker), incoming or written on the
+phone. `{msg_id}` is the id `message.received` and `message.sent` carry. Answers `200` with the
+decrypted file as the body, `Content-Length`, and as `Content-Type` the type the message names
+(`application/octet-stream` when it names none). That type is the sender's word and is not checked
+against the content, so do not let a browser decide what to do with the file from it.
+
+```bash
+curl -s "${H[@]}" -o photo.jpg $API/sessions/s1762591234/messages/3EB0A1B2C3D4/media
+```
+
+A file that is already on disk (downloaded in the app, or fetched for an earlier request) is served
+at once, also while the number is not connected. Otherwise warust downloads it from WhatsApp first:
+that needs the number connected and can take a while for a large file. Requests for the same file
+share one download, and at most two downloads run at a time. A file fetched this way is kept for
+3 days in `fetched/` in the data folder and then removed; asking again downloads it again, for as
+long as WhatsApp keeps it. Files downloaded in the app are never removed by this.
+
+| Status | `code` | When |
+|---|---|---|
+| `404` | `message_not_found` | This number has no message with that id |
+| `404` | `no_media` | Text, a location, a message deleted for everyone, or nothing to download the file with |
+| `409` | `not_connected` | The file must be downloaded and the number is not connected |
+| `410` | `media_gone` | WhatsApp no longer keeps the file |
+| `413` | `too_large` | The file is over 100 MB |
+| `502` | `download_failed` | The download failed for another reason; ask again later |
 
 #### `POST /sessions/{id}/messages/{msg_id}/forward`
 
@@ -674,6 +703,21 @@ GET /sessions/{id}/messages/{msg_id}
   Once sent, "id" is the WhatsApp id and "local_id" the api-... id; both work.
   status: queued > sent > delivered > read, or failed (reason in "error");
   "received" for an incoming message.
+
+GET /sessions/{id}/messages/{msg_id}/media
+  The file of a message (photo, video, voice note, document, sticker),
+  incoming or written on the phone; msg_id as in message.received and
+  message.sent. 200 with the decrypted file as the body, Content-Type the
+  type the message names (application/octet-stream when it names none; it is
+  the sender's word, not checked) and Content-Length.
+  A file already on disk is served even when the number is not connected.
+  Else warust downloads it first, which needs the number connected and may
+  take a while for a large file; it then keeps the file 3 days for later
+  requests. Requests for the same file share one download.
+  Errors: 404 message_not_found; 404 no_media (text, a location, a deleted
+  message, or nothing to download it with); 409 not_connected; 410 media_gone
+  (WhatsApp no longer keeps it); 413 too_large (over 100 MB); 502
+  download_failed (anything else: ask again later).
 
 POST /sessions/{id}/messages/{msg_id}/forward
   Body {"to": ["628111...", "628222..."], "allow_cold": false, "typing": true},

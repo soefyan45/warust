@@ -4,7 +4,10 @@
 //! fields are stored with the message so the file can be downloaded on demand.
 
 use crate::i18n::tr;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use whatsapp_rust::download::{DownloadParams, MediaType};
 use whatsapp_rust::serde_json::{Value, json};
@@ -15,7 +18,7 @@ use whatsapp_rust::upload::UploadOptions;
 /// Files are read into memory before upload; anything larger is refused.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Received files larger than this are not downloaded.
-const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
+pub const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 const THUMBNAIL_SIDE: u32 = 96;
 
 fn extension(path: &Path) -> String {
@@ -288,6 +291,17 @@ pub async fn message(client: &Client, path: &Path, caption: &str) -> Result<wa::
 
 pub fn dir(data_dir: &Path, session: &str) -> PathBuf {
     data_dir.join("media").join(session)
+}
+
+/// Files fetched for the REST API (`GET …/messages/{id}/media`), per number:
+/// a cache apart from the files the user downloaded in the app, emptied by
+/// age (`sweep_fetched`).
+pub fn fetched_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("fetched")
+}
+
+pub fn fetched_dir(data_dir: &Path, session: &str) -> PathBuf {
+    fetched_root(data_dir).join(session)
 }
 
 /// Videos fetched only to be played (#167): not kept, emptied at each start
@@ -582,18 +596,71 @@ fn target(dir: &Path, msg_id: &str, kind: &str, name: Option<&str>) -> PathBuf {
     dir.join(format!("{}{tail}", stem(msg_id)))
 }
 
+/// Why a received file could not be fetched.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DownloadError {
+    /// Larger than `MAX_DOWNLOAD`.
+    TooLarge,
+    /// The message has no file, or nothing to download it with.
+    NoData(String),
+    /// WhatsApp no longer keeps the file.
+    Gone(String),
+    /// A download is needed and the number is not connected.
+    NotConnected,
+    Failed(String),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str(&crate::trf!("File is larger than {} MB", "File lebih dari {} MB", MAX_DOWNLOAD / 1024 / 1024)),
+            Self::NotConnected => f.write_str(tr("This number is not connected", "Nomor ini tidak tersambung")),
+            Self::NoData(why) | Self::Gone(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Where the file of a message is or would be in `dir`, from its stored record.
+pub fn file_path(dir: &Path, msg_id: &str, media: &Value) -> PathBuf {
+    let text = |key: &str| media.get(key).and_then(Value::as_str);
+    target(dir, msg_id, text("k").unwrap_or("document"), text("name"))
+}
+
+/// Writes `bytes` to `path` whole or not at all: a reader never finds half a
+/// file under the final name.
+fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let count = PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = dir.join(format!(".{name}.{}-{count}{PART_SUFFIX}", std::process::id()));
+    let written = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
+/// What a file being written is called until it is whole.
+const PART_SUFFIX: &str = ".part";
+
 /// Downloads and decrypts a received file into `dir`, using the fields that
 /// `describe` stored.
-pub async fn download(client: &Client, media: &Value, dir: &Path, msg_id: &str) -> Result<PathBuf, String> {
-    let text = |key: &str| media.get(key).and_then(Value::as_str);
-    let kind = text("k").unwrap_or("document");
+pub async fn download(client: &Client, media: &Value, dir: &Path, msg_id: &str) -> Result<PathBuf, DownloadError> {
+    use whatsapp_rust::download::ClientDownloadError;
+    let broken = || DownloadError::NoData(tr("Broken download data", "Data unduhan rusak").to_owned());
+    let kind = media.get("k").and_then(Value::as_str).unwrap_or("document");
     let size = media.get("size").and_then(Value::as_u64).unwrap_or(0);
     if size > MAX_DOWNLOAD {
-        return Err(crate::trf!("File is larger than {} MB", "File lebih dari {} MB", MAX_DOWNLOAD / 1024 / 1024));
+        return Err(DownloadError::TooLarge);
     }
-    let dl = media.get("dl").filter(|d| !d.is_null()).ok_or(tr("No download data", "Data unduhan tidak ada"))?;
-    let field = |key: &str| dl.get(key).and_then(Value::as_str).and_then(unhex).ok_or(tr("Broken download data", "Data unduhan rusak"));
-    let direct_path = dl.get("p").and_then(Value::as_str).ok_or(tr("Broken download data", "Data unduhan rusak"))?;
+    let dl = media
+        .get("dl")
+        .filter(|d| !d.is_null())
+        .ok_or_else(|| DownloadError::NoData(tr("No download data", "Data unduhan tidak ada").to_owned()))?;
+    let field = |key: &str| dl.get(key).and_then(Value::as_str).and_then(unhex).ok_or_else(broken);
+    let direct_path = dl.get("p").and_then(Value::as_str).ok_or_else(broken)?;
     let params = DownloadParams::encrypted(
         direct_path,
         &field("key")?,
@@ -602,20 +669,247 @@ pub async fn download(client: &Client, media: &Value, dir: &Path, msg_id: &str) 
         size,
         media_type(kind),
     )
-    .map_err(|e| crate::trf!("Broken download data: {e:?}", "Data unduhan rusak: {e:?}"))?;
-    let bytes = client
-        .download(&params, Default::default())
-        .await
-        .map_err(|e| crate::trf!("Download failed: {e:?}", "Unduh gagal: {e:?}"))?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = target(dir, msg_id, kind, text("name"));
-    std::fs::write(&path, bytes).map_err(|e| crate::trf!("Could not save: {e}", "Gagal menyimpan: {e}"))?;
+    .map_err(|e| DownloadError::NoData(crate::trf!("Broken download data: {e:?}", "Data unduhan rusak: {e:?}")))?;
+    let bytes = client.download(&params, Default::default()).await.map_err(|e| {
+        let why = crate::trf!("Download failed: {e:?}", "Unduh gagal: {e:?}");
+        // Refused by every host even with a fresh route: the file is gone.
+        if matches!(e, ClientDownloadError::ReferenceRejected(_)) { DownloadError::Gone(why) } else { DownloadError::Failed(why) }
+    })?;
+    let path = file_path(dir, msg_id, media);
+    save(&path, &bytes).map_err(|e| DownloadError::Failed(crate::trf!("Could not save: {e}", "Gagal menyimpan: {e}")))?;
     Ok(path)
+}
+
+pub type Fetched = Result<PathBuf, DownloadError>;
+
+/// Downloads running at once for the REST API. A download holds the whole
+/// file in memory, so a large one takes every slot.
+const FETCH_SLOTS: u32 = 2;
+const LARGE_FETCH: u64 = 16 * 1024 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a file fetched for the REST API is kept; asking again after that
+/// downloads it again, for as long as WhatsApp keeps it.
+pub const FETCHED_KEEP: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+/// A half-written file older than this was left by a run that stopped.
+const PART_KEEP: Duration = Duration::from_secs(60 * 60);
+
+/// The files being fetched for the REST API: one download per file however
+/// many requests ask for it, and only a few downloads at a time.
+#[derive(Clone)]
+pub struct Fetches {
+    asking: Arc<Mutex<HashMap<PathBuf, Vec<tokio::sync::oneshot::Sender<Fetched>>>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Fetches {
+    fn default() -> Self {
+        Self { asking: Arc::default(), slots: Arc::new(tokio::sync::Semaphore::new(FETCH_SLOTS as usize)) }
+    }
+}
+
+impl Fetches {
+    /// Answers `reply` with the file at `path`. `job` makes it (`size` bytes),
+    /// and runs only when no job for the same file is running: a second
+    /// request waits for the first one's answer.
+    pub fn fetch<F>(&self, path: PathBuf, size: u64, reply: tokio::sync::oneshot::Sender<Fetched>, job: F)
+    where
+        F: Future<Output = Fetched> + Send + 'static,
+    {
+        {
+            let Ok(mut asking) = self.asking.lock() else {
+                return;
+            };
+            if let Some(waiting) = asking.get_mut(&path) {
+                waiting.push(reply);
+                return;
+            }
+            asking.insert(path.clone(), vec![reply]);
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = this.run(&path, size, job).await;
+            let waiting = this.asking.lock().ok().and_then(|mut asking| asking.remove(&path)).unwrap_or_default();
+            for reply in waiting {
+                let _ = reply.send(result.clone());
+            }
+        });
+    }
+
+    async fn run<F>(&self, path: &Path, size: u64, job: F) -> Fetched
+    where
+        F: Future<Output = Fetched> + Send + 'static,
+    {
+        let failed = |why: &str| DownloadError::Failed(why.to_owned());
+        let slots = if size > LARGE_FETCH { FETCH_SLOTS } else { 1 };
+        let _slot = self.slots.acquire_many(slots).await.map_err(|_| failed("Download stopped"))?;
+        // Made while this one waited for its turn.
+        if path.is_file() {
+            return Ok(path.to_owned());
+        }
+        // A task of its own, so a job that panics still answers.
+        let mut job = tokio::spawn(job);
+        match tokio::time::timeout(FETCH_TIMEOUT, &mut job).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(failed("Download stopped")),
+            Err(_) => {
+                job.abort();
+                Err(failed("Download timed out"))
+            }
+        }
+    }
+}
+
+/// Removes the files under `root` (one folder per number) that were fetched
+/// more than `keep` ago, and half-written ones a stopped run left. Returns
+/// how many went.
+pub fn sweep_fetched(root: &Path, keep: Duration) -> usize {
+    let now = std::time::SystemTime::now();
+    let old = |entry: &std::fs::DirEntry, keep: Duration| {
+        let modified = entry.metadata().and_then(|m| m.modified()).ok();
+        modified.and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age > keep)
+    };
+    let mut removed = 0;
+    for session in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        for file in std::fs::read_dir(session.path()).into_iter().flatten().flatten() {
+            let part = file.file_name().to_string_lossy().ends_with(PART_SUFFIX);
+            if file.path().is_file() && old(&file, if part { PART_KEEP.min(keep) } else { keep }) && std::fs::remove_file(file.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("warust-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_file_is_saved_whole_under_its_name() {
+        let dir = scratch("save");
+        let path = dir.join("fetched").join("s1").join("IMG1.jpg");
+        save(&path, b"first").unwrap();
+        save(&path, b"second, longer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second, longer");
+        // Nothing half-written is left next to it.
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["IMG1.jpg"]);
+        // A message id or a document's name cannot leave the folder.
+        for (id, name) in [("../../x", None), ("a/b", Some("../../../etc/passwd")), ("..", Some("..")), ("/etc/passwd", Some("\\..\\x"))] {
+            let record = json!({ "k": "document", "name": name });
+            let made = file_path(&dir, id, &record);
+            assert_eq!(made.parent(), Some(dir.as_path()), "{id} {name:?}");
+            assert!(!made.file_name().unwrap().to_string_lossy().contains('/'));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_requests_for_a_file_download_it_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let dir = scratch("fetch-once");
+        let path = dir.join("IMG1.jpg");
+        let fetches = Fetches::default();
+        let (runs, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new()));
+        let job = |runs: Arc<AtomicUsize>, gate: Arc<tokio::sync::Notify>, path: PathBuf| async move {
+            runs.fetch_add(1, SeqCst);
+            gate.notified().await;
+            save(&path, b"jpg").map(|()| path).map_err(|e| DownloadError::Failed(e.to_string()))
+        };
+        let mut answers = Vec::new();
+        for _ in 0..5 {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            fetches.fetch(path.clone(), 3, reply, job(runs.clone(), gate.clone(), path.clone()));
+            answers.push(answer);
+        }
+        // All five wait on the one download; none is answered early.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(runs.load(SeqCst), 1);
+        assert!(answers.iter_mut().all(|a| a.try_recv().is_err()) && !path.exists());
+        gate.notify_one();
+        for answer in answers {
+            assert_eq!(answer.await.unwrap(), Ok(path.clone()));
+        }
+        assert_eq!((runs.load(SeqCst), std::fs::read(&path).unwrap()), (1, b"jpg".to_vec()));
+        // Asked again later with the file there: no download at all.
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        fetches.fetch(path.clone(), 3, reply, job(runs.clone(), gate.clone(), path.clone()));
+        assert_eq!(answer.await.unwrap(), Ok(path.clone()));
+        assert_eq!(runs.load(SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn few_downloads_run_at_once_and_a_failed_one_still_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let dir = scratch("fetch-slots");
+        let fetches = Fetches::default();
+        // Running now, the most at once, and the most beside the large one.
+        let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)));
+        let mut answers = Vec::new();
+        for i in 0..10 {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let (counts, path) = (counts.clone(), dir.join(format!("F{i}.bin")));
+            let large = i == 3;
+            fetches.fetch(path.clone(), if large { LARGE_FETCH + 1 } else { 10 }, reply, async move {
+                let now = counts.0.fetch_add(1, SeqCst) + 1;
+                counts.1.fetch_max(now, SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if large {
+                    counts.2.fetch_max(counts.0.load(SeqCst), SeqCst);
+                }
+                counts.0.fetch_sub(1, SeqCst);
+                if i == 5 {
+                    panic!("a download that breaks");
+                }
+                Ok(path)
+            });
+            answers.push(answer);
+        }
+        for (i, answer) in answers.into_iter().enumerate() {
+            let answer = answer.await.expect("every request is answered");
+            assert_eq!(answer.is_ok(), i != 5, "{i}: {answer:?}");
+        }
+        // Never more than the slots, and the large one with nothing beside it.
+        assert_eq!((counts.1.load(SeqCst), counts.2.load(SeqCst)), (FETCH_SLOTS as usize, 1));
+        assert!(fetches.asking.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetched_files_go_by_age_and_nothing_else_does() {
+        let dir = scratch("sweep");
+        let root = fetched_root(&dir);
+        let (fetched, kept) = (fetched_dir(&dir, "s1"), self::dir(&dir, "s1"));
+        std::fs::create_dir_all(&fetched).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        let aged = |path: PathBuf, age: Duration| {
+            std::fs::write(&path, b"x").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+            path
+        };
+        let day = Duration::from_secs(86_400);
+        let old = aged(fetched.join("OLD.jpg"), FETCHED_KEEP + day);
+        let fresh = aged(fetched.join("NEW.jpg"), day);
+        let stale_part = aged(fetched.join(".X.jpg.1-0.part"), day);
+        let live_part = aged(fetched.join(".Y.jpg.1-1.part"), Duration::from_secs(60));
+        // Downloaded in the app long ago: not the API's to remove.
+        let users = aged(kept.join("OLD.jpg"), FETCHED_KEEP * 100);
+        assert_eq!(sweep_fetched(&root, FETCHED_KEEP), 2);
+        assert!(!old.exists() && !stale_part.exists());
+        assert!(fresh.exists() && live_part.exists() && users.exists());
+        // A data folder without the cache is fine.
+        assert_eq!(sweep_fetched(&dir.join("nope"), FETCHED_KEEP), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_location_keeps_where_it_is_and_its_map() {

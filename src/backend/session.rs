@@ -253,7 +253,7 @@ impl Running {
                 }
                 Err(e) => {
                     log::warn!("session {id}: download failed: {e}");
-                    state.set_download(&msg_id, Some(Some(e)));
+                    state.set_download(&msg_id, Some(Some(e.to_string())));
                 }
             }
         });
@@ -273,7 +273,7 @@ impl Running {
                 }
                 Err(e) => {
                     log::warn!("session {id}: stream failed: {e}");
-                    state.set_download(&msg_id, Some(Some(e)));
+                    state.set_download(&msg_id, Some(Some(e.to_string())));
                 }
             }
         });
