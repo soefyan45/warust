@@ -495,8 +495,9 @@ def valid(secret: str, body: bytes, signature: str) -> bool:
 
 | Event | When | `data` |
 |---|---|---|
-| `message.received` | A message came in | `id`, `chat`, `from` (sender JID), `push_name`, `is_group`, `text`, `timestamp`, `media` |
-| `message.status` | A message from this number was sent, delivered, read, or failed | `id`, `status`; for sends from warust also `local_id`, `chat`, `error` |
+| `message.received` | A message came in | `id`, `chat`, `from` (sender JID), `phone`, `push_name`, `is_group`, `text`, `timestamp`, `media` |
+| `message.sent` | This number wrote a message on the phone or another linked device (not through warust: those have `message.status`) | as `message.received`: `from` is this number, `phone` the recipient, `push_name` is `null` |
+| `message.status` | A message from this number was sent, delivered, read, or failed | `id`, `status`, `phone`; for sends from warust also `local_id`, `chat`, `error` |
 | `message.edited` | A message was edited | `id`, `chat`, `text` (the new text) |
 | `message.deleted` | A message was deleted for everyone | `id`, `chat` |
 | `message.reaction` | Someone, or this number from the phone, reacted to a message or took a reaction back | `id` (the message reacted to), `chat`, `from`, `from_me`, `emoji` (empty when taken back) |
@@ -510,18 +511,25 @@ brackets, such as `[Gambar]`, followed by the caption. Example `data` of
 
 ```json
 {"id": "3EB0A1B2C3D4", "chat": "628987654321@s.whatsapp.net", "from": "628987654321@s.whatsapp.net",
- "push_name": "Budi", "is_group": false, "text": "Mau pesan 2", "timestamp": 1762591300, "media": null}
+ "phone": "628987654321", "push_name": "Budi", "is_group": false, "text": "Mau pesan 2",
+ "timestamp": 1762591300, "media": null}
 ```
+
+WhatsApp addresses many private chats by a `…@lid` id, which holds no phone number, so `chat` and
+`from` may look like `111222333444555@lid`. `phone` is the number of the other side of a private
+chat, as digits with the country code. It is `null` when warust does not know the number behind a
+LID yet, and `null` for a group. `message.sent` and `message.status` carry it the same way, for the
+chat the message is in.
 
 When a send from the API goes out, `message.status` comes with both ids, so you can match it to the
 `api-…` id the API returned:
 
 ```json
 {"id": "3EB0C1D2E3F4", "local_id": "api-1762591300123456789", "chat": "628987654321@s.whatsapp.net",
- "status": "sent", "error": null}
+ "phone": "628987654321", "status": "sent", "error": null}
 ```
 
-Later receipts (`delivered`, `read`) carry only `id` and `status`.
+Later receipts (`delivered`, `read`) carry only `id`, `status` and `phone`.
 
 ### Triggers
 
@@ -709,10 +717,18 @@ Signature: "sha256=" + hex(HMAC-SHA256(webhook secret, raw request body)).
 Compare it in constant time, against the raw body before parsing it.
 
 Events and their data:
-- message.received: {"id", "chat", "from" (sender JID), "push_name", "is_group",
-  "text", "timestamp", "media"}
-- message.status: {"id", "status"} (sent | delivered | read | failed); a send
-  from warust also has "local_id" (the api-... id), "chat", "error"
+- message.received: {"id", "chat", "from" (sender JID), "phone", "push_name",
+  "is_group", "text", "timestamp", "media"}. "chat" and "from" may be a
+  ...@lid address, which holds no phone number: "phone" is the other side's
+  number of a private chat as digits with the country code ("628123456789"),
+  null when warust does not know it yet, and null for a group.
+- message.sent: a message this number wrote on the phone or another linked
+  device; same data as message.received, with "from" this number, "phone"
+  the recipient and "push_name" null. Not sent for a message warust sent
+  itself (API or app): message.status tells of those.
+- message.status: {"id", "status", "phone"} (sent | delivered | read | failed);
+  "phone" as above, for the chat the message is in. A send from warust also
+  has "local_id" (the api-... id), "chat", "error"
 - message.edited: {"id", "chat", "text" (the new text)}
 - message.deleted: {"id", "chat"} (deleted for everyone)
 - message.reaction: {"id" (the message reacted to), "chat", "from", "from_me",

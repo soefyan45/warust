@@ -1,5 +1,5 @@
-//! Webhook delivery. Events (`message.received`, `message.status`,
-//! `session.status`) are POSTed as JSON to the session's URL (its override,
+//! Webhook delivery. Events (`message.received`, `message.sent`,
+//! `message.status`, `session.status`) are POSTed as JSON to the session's URL (its override,
 //! else the global one), signed with HMAC-SHA256 of the body, and retried with
 //! backoff while the endpoint is down. The last deliveries show in the UI.
 

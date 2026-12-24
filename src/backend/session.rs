@@ -1198,6 +1198,58 @@ fn on_status(state: &Updater, id: &str, chats: &Arc<Mutex<Store>>, ctx: &Message
     }
 }
 
+/// A message as the webhook tells of it.
+struct Heard<'a> {
+    id: &'a str,
+    chat: &'a str,
+    /// Bare JID of who wrote it.
+    from: &'a str,
+    /// The number a LID-addressed private chat came with: the sender's, or
+    /// the recipient's for a message of our own.
+    alt: Option<&'a str>,
+    from_me: bool,
+    is_group: bool,
+    push_name: &'a str,
+    text: &'a str,
+    timestamp: i64,
+    media: &'a Option<Value>,
+}
+
+/// The webhook event of a message: `message.received`, or `message.sent` for
+/// one this number wrote on the phone or another linked device. None for an
+/// own message that is `known` already: warust sent that one itself and tells
+/// of it with `message.status`.
+fn message_event(book: Option<&Book>, heard: &Heard, known: bool) -> Option<(&'static str, Value)> {
+    if heard.from_me && known {
+        return None;
+    }
+    // In a private chat the chat is the other side, whoever wrote.
+    let phone = if heard.is_group { None } else { store::chat_phone(book, heard.chat, heard.alt) };
+    let data = json!({
+        "id": heard.id,
+        "chat": heard.chat,
+        "from": heard.from,
+        "phone": phone,
+        "push_name": (!heard.push_name.is_empty()).then_some(heard.push_name),
+        "is_group": heard.is_group,
+        "text": heard.text,
+        "timestamp": heard.timestamp,
+        "media": heard.media,
+    });
+    Some((if heard.from_me { "message.sent" } else { "message.received" }, data))
+}
+
+/// The number of the private chat a delivery or read receipt belongs to.
+fn receipt_phone(book: Option<&Book>, source: &whatsapp_rust::wacore::types::message::MessageSource) -> Option<String> {
+    if source.is_group || source.chat.is_group() {
+        return None;
+    }
+    let chat = source.chat.to_string();
+    // The receipt comes from the other side, so its alternate JID is theirs.
+    let alt = source.sender_alt.as_ref().filter(|_| !source.is_from_me).map(|pn| pn.to_string());
+    store::chat_phone(book, &chat, alt.as_deref())
+}
+
 fn on_message(
     state: &Updater,
     id: &str,
@@ -1243,11 +1295,10 @@ fn on_message(
     };
     let mut records: Vec<Value> = Vec::new();
     // A 1:1 chat addressed by LID tells us the phone number too.
-    if chat.ends_with("@lid") && !source.is_group {
-        let alt = if source.is_from_me { &source.recipient_alt } else { &source.sender_alt };
-        if let Some(pn) = alt {
-            records.push(store::lid_record(&chat, &pn.to_string()));
-        }
+    let alt = if source.is_from_me { &source.recipient_alt } else { &source.sender_alt };
+    let alt = alt.as_ref().filter(|_| !source.is_group).map(|pn| pn.to_string());
+    if let (true, Some(pn)) = (chat.ends_with("@lid"), &alt) {
+        records.push(store::lid_record(&chat, pn));
     }
     let push_name = ctx.info.push_name.to_string();
     if !source.is_from_me && !push_name.is_empty() {
@@ -1269,6 +1320,8 @@ fn on_message(
     }
     let status = if source.is_from_me { Delivery::Sent } else { Delivery::Received };
     let msg_id = ctx.info.id.to_string();
+    // Sent through warust (or delivered twice) when the book has it already.
+    let known = source.is_from_me && state.book(id).is_some_and(|b| b.holds(&chat, &msg_id));
     let media = media::describe(&ctx.message, &media::dir(&state.data_dir, id), &msg_id);
     let record = store::msg_record(
         &chat,
@@ -1294,17 +1347,22 @@ fn on_message(
     let sender = source.sender.to_string();
     let lids = unknown_lids(state.book(id).as_deref(), [chat.as_str(), sender.as_str()].into_iter().chain(mentions.iter().map(String::as_str)));
     learn_lids(state, id, chats, ctx.client.clone(), lids);
+    let heard = Heard {
+        id: &msg_id,
+        chat: &chat,
+        from: &store::bare(&sender),
+        alt: alt.as_deref(),
+        from_me: source.is_from_me,
+        is_group: source.is_group,
+        push_name: &push_name,
+        text: &text,
+        timestamp: ctx.info.timestamp.timestamp(),
+        media: &summary,
+    };
+    if let Some((event, data)) = message_event(state.book(id).as_deref(), &heard, known) {
+        state.emit(id, event, data);
+    }
     if !source.is_from_me {
-        state.emit(id, "message.received", json!({
-            "id": msg_id,
-            "chat": chat,
-            "from": store::bare(&source.sender.to_string()),
-            "push_name": (!push_name.is_empty()).then_some(&push_name),
-            "is_group": source.is_group,
-            "text": text,
-            "timestamp": ctx.info.timestamp.timestamp(),
-            "media": summary,
-        }));
         let kind = summary.as_ref().and_then(|m| m["kind"].as_str()).unwrap_or("text").to_owned();
         let caption = if kind != "text" && text.starts_with('[') {
             text.split_once(']').map(|(_, rest)| rest.trim().to_owned()).unwrap_or_default()
@@ -1502,8 +1560,9 @@ async fn on_event(
                 .map(|m| store::status_record(&m.to_string(), &status))
                 .collect();
             state.record(id, chats, &records);
+            let phone = receipt_phone(state.book(id).as_deref(), &receipt.source);
             for m in &receipt.message_ids {
-                state.emit(id, "message.status", json!({ "id": m.to_string(), "status": status.code() }));
+                state.emit(id, "message.status", json!({ "id": m.to_string(), "status": status.code(), "phone": phone }));
             }
         }
         // Muted or unmuted on the phone (#87): `-1` (or no end) is always,
@@ -1788,10 +1847,12 @@ async fn send_worker(
             Ok(real_id) => (real_id.as_str(), "sent", None),
             Err(e) => (message.local_id.as_str(), "failed", Some(e.as_str())),
         };
+        let phone = store::chat_phone(state.book(&id).as_deref(), &message.chat, None);
         state.emit(&id, "message.status", json!({
             "id": msg_id,
             "local_id": message.local_id,
             "chat": message.chat,
+            "phone": phone,
             "status": status,
             "error": error,
         }));
@@ -2469,6 +2530,114 @@ mod tests {
         assert_eq!(mask_phone("6281212344410@s.whatsapp.net"), "+62 812-****-4410");
         assert_eq!(mask_phone("6285200001234:12@s.whatsapp.net"), "+62 852-****-1234");
         assert_eq!(mask_phone("12345"), "+12345");
+    }
+}
+
+#[cfg(test)]
+mod webhook_message_tests {
+    use super::*;
+
+    const LID: &str = "111222333444555@lid";
+
+    fn heard<'a>(chat: &'a str, from: &'a str, from_me: bool, media: &'a Option<Value>) -> Heard<'a> {
+        Heard { id: "3EB0A1", chat, from, alt: None, from_me, is_group: chat.ends_with("@g.us"), push_name: "Budi", text: "halo", timestamp: 1_766_540_000, media }
+    }
+
+    fn book(records: &[Value]) -> Book {
+        let mut book = Book::default();
+        for record in records {
+            book.apply(record);
+        }
+        book
+    }
+
+    #[test]
+    fn a_lid_chat_carries_the_number_when_it_is_known() {
+        let (none, empty) = (None, Book::default());
+        // From the message itself.
+        let with_alt = Heard { alt: Some("628123456789@s.whatsapp.net"), ..heard(LID, LID, false, &none) };
+        let (event, data) = message_event(Some(&empty), &with_alt, false).unwrap();
+        assert_eq!((event, &data["phone"]), ("message.received", &json!("628123456789")));
+        // The addressing is left as it came.
+        assert_eq!((&data["chat"], &data["from"], &data["is_group"]), (&json!(LID), &json!(LID), &json!(false)));
+        // From the book, and with a device part on the number.
+        let known = book(&[store::lid_record(LID, "628123456789:12@s.whatsapp.net")]);
+        let (_, data) = message_event(Some(&known), &heard(LID, LID, false, &none), false).unwrap();
+        assert_eq!(data["phone"], "628123456789");
+        // A chat addressed by number needs neither.
+        let (_, data) = message_event(None, &heard("628123456789@s.whatsapp.net", "628123456789@s.whatsapp.net", false, &none), false).unwrap();
+        assert_eq!(data["phone"], "628123456789");
+    }
+
+    #[test]
+    fn an_unknown_lid_gives_no_number() {
+        let none = None;
+        for book in [None, Some(&Book::default())] {
+            let (event, data) = message_event(book, &heard(LID, LID, false, &none), false).unwrap();
+            assert_eq!((event, &data["phone"], &data["chat"]), ("message.received", &Value::Null, &json!(LID)));
+        }
+        // An alternate JID that is itself a LID is not a number either.
+        let lid_alt = Heard { alt: Some("999888777666@lid"), ..heard(LID, LID, false, &none) };
+        assert_eq!(message_event(None, &lid_alt, false).unwrap().1["phone"], Value::Null);
+    }
+
+    #[test]
+    fn a_group_has_no_number() {
+        let none = None;
+        let known = book(&[store::lid_record(LID, "628123456789@s.whatsapp.net")]);
+        // The sender's number is known both ways, and still is not the chat's.
+        let group = Heard { alt: Some("628123456789@s.whatsapp.net"), ..heard("120363000000000001@g.us", LID, false, &none) };
+        let (event, data) = message_event(Some(&known), &group, false).unwrap();
+        assert_eq!((event, &data["phone"], &data["is_group"], &data["from"]), ("message.received", &Value::Null, &json!(true), &json!(LID)));
+        // Nor do a channel and the status feed, whatever came with them.
+        for chat in ["120363111111111111@newsletter", "status@broadcast"] {
+            assert_eq!(store::chat_phone(Some(&known), chat, Some("628123456789@s.whatsapp.net")), None, "{chat}");
+        }
+    }
+
+    #[test]
+    fn an_own_message_is_sent_with_the_recipients_number() {
+        let media = Some(json!({ "kind": "image", "name": null, "mime": "image/jpeg", "size": 1024 }));
+        let own = "628111000111@s.whatsapp.net";
+        let typed = Heard { alt: Some("628123456789@s.whatsapp.net"), push_name: "", ..heard(LID, own, true, &media) };
+        let (event, data) = message_event(Some(&Book::default()), &typed, false).unwrap();
+        assert_eq!(event, "message.sent");
+        assert_eq!((&data["phone"], &data["chat"], &data["from"], &data["push_name"]), (&json!("628123456789"), &json!(LID), &json!(own), &Value::Null));
+        assert_eq!(data["media"]["kind"], "image");
+        // The same fields as an incoming one.
+        let (_, incoming) = message_event(None, &heard(LID, LID, false, &media), false).unwrap();
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&data), keys(&incoming));
+        // One warust sent itself is in the book already and has `message.status`.
+        assert!(message_event(Some(&Book::default()), &typed, true).is_none());
+        // An incoming one is told of whatever the book holds.
+        assert!(message_event(None, &heard(LID, LID, false, &media), true).is_some());
+    }
+
+    /// What `known` is read from: a queued send keeps its place in the book
+    /// under the id the server gave it.
+    #[test]
+    fn the_book_knows_what_warust_sent() {
+        let chat = "628123456789@s.whatsapp.net";
+        let mut sent = book(&[
+            store::lid_record(LID, chat),
+            store::msg_record(chat, "api-1", true, "", "halo", 1_766_540_000, &Delivery::Queued, false),
+        ]);
+        assert!(!sent.holds(chat, "3EB0A1"));
+        sent.apply(&store::rekey_record("api-1", "3EB0A1"));
+        // Under either address of the chat.
+        assert!(sent.holds(chat, "3EB0A1") && sent.holds(LID, "3EB0A1"));
+        assert!(!sent.holds(chat, "3EB0FF") && !sent.holds("628999@s.whatsapp.net", "3EB0A1"));
+    }
+
+    #[test]
+    fn a_receipt_names_the_private_chat_only() {
+        let known = book(&[store::lid_record(LID, "628123456789@s.whatsapp.net")]);
+        assert_eq!(store::chat_phone(Some(&known), LID, None).as_deref(), Some("628123456789"));
+        assert_eq!(store::chat_phone(None, LID, None), None);
+        assert_eq!(store::chat_phone(Some(&known), "120363000000000001@g.us", None), None);
+        assert_eq!(store::phone_of("628123456789:3@s.whatsapp.net").as_deref(), Some("628123456789"));
+        assert_eq!(store::phone_of(LID), None);
     }
 }
 

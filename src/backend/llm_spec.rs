@@ -177,10 +177,18 @@ Signature: "sha256=" + hex(HMAC-SHA256(webhook secret, raw request body)).
 Compare it in constant time, against the raw body before parsing it.
 
 Events and their data:
-- message.received: {"id", "chat", "from" (sender JID), "push_name", "is_group",
-  "text", "timestamp", "media"}
-- message.status: {"id", "status"} (sent | delivered | read | failed); a send
-  from warust also has "local_id" (the api-... id), "chat", "error"
+- message.received: {"id", "chat", "from" (sender JID), "phone", "push_name",
+  "is_group", "text", "timestamp", "media"}. "chat" and "from" may be a
+  ...@lid address, which holds no phone number: "phone" is the other side's
+  number of a private chat as digits with the country code ("628123456789"),
+  null when warust does not know it yet, and null for a group.
+- message.sent: a message this number wrote on the phone or another linked
+  device; same data as message.received, with "from" this number, "phone"
+  the recipient and "push_name" null. Not sent for a message warust sent
+  itself (API or app): message.status tells of those.
+- message.status: {"id", "status", "phone"} (sent | delivered | read | failed);
+  "phone" as above, for the chat the message is in. A send from warust also
+  has "local_id" (the api-... id), "chat", "error"
 - message.edited: {"id", "chat", "text" (the new text)}
 - message.deleted: {"id", "chat"} (deleted for everyone)
 - message.reaction: {"id" (the message reacted to), "chat", "from", "from_me",
