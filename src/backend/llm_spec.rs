@@ -73,9 +73,13 @@ DELETE /sessions/{id}
   Unlinks and deletes the number with its chats. 202 {"status": "removing"}
 
 GET /sessions/{id}/qr
-  200 {"status", "qr", "pair_code"}. While status is "pairing", "qr" is the QR
-  text to draw and scan (WhatsApp > Linked devices > Link a device); it changes
-  every few seconds. "pair_code" is set after POST .../pair-code.
+  200 {"status", "qr", "qr_expires_in", "pair_code"}. While status is "pairing",
+  "qr" is the QR text to draw and scan (WhatsApp > Linked devices > Link a
+  device) and "qr_expires_in" the whole seconds until it is replaced: read
+  again when it runs out. Both are null without a code to scan: before the
+  first one, once its time is over, and as soon as the phone has scanned it
+  (status stays "pairing" for the few seconds until "connected").
+  "pair_code" is set after POST .../pair-code.
 
 POST /sessions/{id}/pair-code
   Body {"phone": "628123456789"} (the number being linked, with country code).

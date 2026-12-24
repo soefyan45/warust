@@ -180,7 +180,7 @@ curl -s "${H[@]}" -X POST $API/sessions -d '{"name": "Sales"}'
 #    → {"id": "s1762591234", "status": "starting", ...}
 curl -s "${H[@]}" -X POST $API/sessions/s1762591234/pair-code -d '{"phone": "628123456789"}'
 curl -s "${H[@]}" $API/sessions/s1762591234/qr
-#    → {"status": "pairing", "qr": "2@...", "pair_code": "ABCD1234"}
+#    → {"status": "pairing", "qr": "2@...", "qr_expires_in": 20, "pair_code": "ABCD1234"}
 #    Phone: WhatsApp → Linked devices → Link a device → Link with phone number instead
 
 # 2. Wait until "status" is "connected"
@@ -278,9 +278,12 @@ Unlinks the number (when linked) and deletes it with its chats. `202 {"status": 
 
 #### `GET /sessions/{id}/qr`
 
-`200 {"status", "qr", "pair_code"}`. While `status` is `pairing`, `qr` holds the QR text: draw it as a
-QR code and scan it on the phone (**Linked devices → Link a device**). It changes every few seconds,
-so read it again. `pair_code` is set after `POST …/pair-code`.
+`200 {"status", "qr", "qr_expires_in", "pair_code"}`. While `status` is `pairing`, `qr` holds the QR
+text: draw it as a QR code and scan it on the phone (**Linked devices → Link a device**).
+`qr_expires_in` is the whole seconds until that code is replaced, so read again when it runs out.
+Both are `null` when there is nothing to scan: before the first code, once its time is over, and as
+soon as the phone has scanned it (`status` stays `pairing` for the few seconds until `connected`).
+`pair_code` is set after `POST …/pair-code`.
 
 #### `POST /sessions/{id}/pair-code`
 
@@ -602,9 +605,13 @@ DELETE /sessions/{id}
   Unlinks and deletes the number with its chats. 202 {"status": "removing"}
 
 GET /sessions/{id}/qr
-  200 {"status", "qr", "pair_code"}. While status is "pairing", "qr" is the QR
-  text to draw and scan (WhatsApp > Linked devices > Link a device); it changes
-  every few seconds. "pair_code" is set after POST .../pair-code.
+  200 {"status", "qr", "qr_expires_in", "pair_code"}. While status is "pairing",
+  "qr" is the QR text to draw and scan (WhatsApp > Linked devices > Link a
+  device) and "qr_expires_in" the whole seconds until it is replaced: read
+  again when it runs out. Both are null without a code to scan: before the
+  first one, once its time is over, and as soon as the phone has scanned it
+  (status stays "pairing" for the few seconds until "connected").
+  "pair_code" is set after POST .../pair-code.
 
 POST /sessions/{id}/pair-code
   Body {"phone": "628123456789"} (the number being linked, with country code).

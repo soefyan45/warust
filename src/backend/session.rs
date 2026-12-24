@@ -16,6 +16,7 @@ use whatsapp_rust::serde_json::{Value, json};
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::types::events::{EventInterest, EventKind, Subscription};
 use whatsapp_rust::wacore::types::message::AddressingMode;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::features::PresencePolicy;
@@ -143,7 +144,67 @@ pub struct Running {
     client: Arc<Client>,
     queue: UnboundedSender<Outgoing>,
     avatars: UnboundedSender<String>,
+    /// The lifecycle events' own mailbox; dropping it ends the subscription.
+    _lifecycle: (Arc<CallbackEventHandler>, Subscription),
     _lock: File,
+}
+
+/// The events that say what state a number is in. The library drops the newest
+/// event when a handler's mailbox is full, and a first link sends one
+/// `ContactUpdate` per saved contact right before `Connected`: on the mailbox
+/// they shared, a phone with a few hundred contacts lost `Connected` and the
+/// number stayed "pairing" for good. These get a mailbox of their own, which a
+/// burst of anything else cannot fill.
+const LIFECYCLE: [EventKind; 11] = [
+    EventKind::PairingQrCode,
+    EventKind::PairingCode,
+    EventKind::PairingQrCodesExhausted,
+    EventKind::PairingCodeError,
+    EventKind::PairSuccess,
+    EventKind::Connected,
+    EventKind::Disconnected,
+    EventKind::LoggedOut,
+    EventKind::StreamReplaced,
+    EventKind::TemporaryBan,
+    EventKind::ConnectFailure,
+];
+
+fn is_lifecycle(kind: EventKind) -> bool {
+    LIFECYCLE.contains(&kind)
+}
+
+/// Waiting lifecycle events; a session sees a handful of them at a time.
+const LIFECYCLE_MAILBOX: usize = 256;
+
+/// Sends the lifecycle events of `client` to `callback` through a mailbox of
+/// their own: one worker, in the order they were accepted.
+fn subscribe_lifecycle<F, Fut>(client: &Arc<Client>, callback: F) -> (Arc<CallbackEventHandler>, Subscription)
+where
+    F: Fn(Arc<Event>, Arc<Client>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let handler = CallbackEventHandler::from_callback(
+        client,
+        EventInterest::of(&LIFECYCLE),
+        EventDelivery::Ordered { capacity: LIFECYCLE_MAILBOX },
+        callback,
+    );
+    let subscription = client.subscribe_handler(handler.clone());
+    (handler, subscription)
+}
+
+/// Waiting events of every other kind. The library's 256 was less than one
+/// address book; this holds the contact burst of a large one. A slot is three
+/// words, so the mailbox itself is under half a megabyte per number.
+const EVENT_MAILBOX: usize = 16_384;
+
+/// What the event handlers of one start of a number remember between events.
+#[derive(Default)]
+struct Flags {
+    /// The queue left by the last run was put back.
+    restored: std::sync::atomic::AtomicBool,
+    /// The phone accepted the link: codes still arriving are not shown.
+    paired: std::sync::atomic::AtomicBool,
 }
 
 impl Running {
@@ -682,8 +743,9 @@ pub async fn start(id: &str, registry: &Registry, state: &Updater, chats: Arc<Mu
 
     // Made before the bot, so its first "connected" can refill the queue.
     let (queue, outgoing) = unbounded_channel();
-    let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let events = (state.clone(), id.to_owned(), chats.clone(), queue.clone(), restored);
+    let flags = Arc::new(Flags::default());
+    let events = (state.clone(), id.to_owned(), chats.clone(), queue.clone(), flags);
+    let lifecycle = events.clone();
     // Groups whose subject was already asked for, so it is fetched once.
     let asked: Arc<Mutex<HashSet<String>>> = Arc::default();
     let messages = (state.clone(), id.to_owned(), chats.clone(), asked);
@@ -702,9 +764,15 @@ pub async fn start(id: &str, registry: &Registry, state: &Updater, chats: Arc<Mu
                 .with_os(if shown.kind.named() { shown.name.as_str() } else { super::registry::this_os() })
                 .with_platform_type(platform(shown.kind)),
         )
+        .with_event_delivery(EventDelivery::BoundedConcurrent { capacity: EVENT_MAILBOX, max_concurrency: 16 })
         .on_event(move |event, client| {
-            let (state, id, chats, queue, restored) = events.clone();
-            async move { on_event(&state, &id, &chats, &queue, &restored, event, &client).await }
+            let (state, id, chats, queue, flags) = events.clone();
+            async move {
+                // Those come through their own mailbox, below.
+                if !is_lifecycle(event.kind()) {
+                    on_event(&state, &id, &chats, &queue, &flags, event, &client).await
+                }
+            }
         })
         .on_message(move |ctx| {
             let (state, id, chats, asked) = messages.clone();
@@ -714,12 +782,19 @@ pub async fn start(id: &str, registry: &Registry, state: &Updater, chats: Arc<Mu
         .await;
     match bot {
         Ok(bot) => {
+            // Subscribed before the bot runs, so the first QR is not missed.
+            // One worker, in order: a code is never handled after the link
+            // that used it.
+            let client = bot.client();
+            let (handler, subscription) = subscribe_lifecycle(&client, move |event, client| {
+                let (state, id, chats, queue, flags) = lifecycle.clone();
+                async move { on_event(&state, &id, &chats, &queue, &flags, event, &client).await }
+            });
             let handle = bot.spawn();
-            let client = handle.client();
             tokio::spawn(send_worker(id.to_owned(), client.clone(), state.clone(), chats, outgoing));
             let (avatars, requests) = unbounded_channel();
             tokio::spawn(super::avatars::worker(client.clone(), state.data_dir.clone(), state.clone(), requests));
-            Some(Running { handle, client, queue, avatars, _lock: lock })
+            Some(Running { handle, client, queue, avatars, _lifecycle: (handler, subscription), _lock: lock })
         }
         Err(e) => {
             state.update(id, |v| v.status = Status::Failed(crate::trf!("Failed to start: {e}", "Gagal memulai: {e}")));
@@ -1274,11 +1349,15 @@ async fn on_event(
     id: &str,
     chats: &Arc<Mutex<Store>>,
     queue: &UnboundedSender<Outgoing>,
-    restored: &std::sync::atomic::AtomicBool,
+    flags: &Flags,
     event: Arc<Event>,
     client: &Arc<Client>,
 ) {
+    use std::sync::atomic::Ordering::Relaxed;
     match &*event {
+        // A code that comes after the phone accepted the link is of no use and
+        // would only make the number look unlinked again.
+        Event::PairingQrCode(_) | Event::PairingCode(_) if flags.paired.load(Relaxed) => {}
         Event::PairingQrCode(qr) => state.update(id, |v| {
             v.status = Status::Pairing;
             v.qr = Some((qr.code.clone(), Instant::now() + qr.timeout));
@@ -1287,6 +1366,15 @@ async fn on_event(
             v.status = Status::Pairing;
             v.pair_code = Some(code.code.clone());
         }),
+        // The phone took the code. `Connected` follows after a reconnect; until
+        // then the number is still pairing, with nothing left to scan.
+        Event::PairSuccess(_) => {
+            flags.paired.store(true, Relaxed);
+            state.update(id, |v| {
+                v.qr = None;
+                v.pair_code = None;
+            });
+        }
         Event::PairingQrCodesExhausted(_) => state.update(id, |v| {
             v.qr = None;
             v.status = Status::Failed(tr("QR expired, link again", "QR kedaluwarsa, tautkan ulang").to_owned());
@@ -1334,7 +1422,7 @@ async fn on_event(
                 }
             });
             // Once per start: what was still queued when the app closed.
-            if !restored.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if !flags.restored.swap(true, Relaxed) {
                 restore_queue(id, queue, state, chats);
             }
         }
@@ -1375,7 +1463,11 @@ async fn on_event(
         Event::IncomingCall(call) => super::call::on_incoming(state, id, client, chats, call),
         Event::MissedCall(missed) => super::call::on_missed(state, id, chats, missed),
         Event::CallEndedElsewhere(ended) => super::call::on_elsewhere(state, ended),
-        Event::LoggedOut(_) => state.update(id, |v| v.status = Status::LoggedOut),
+        Event::LoggedOut(_) => {
+            // A number linked again on this run shows its codes again.
+            flags.paired.store(false, Relaxed);
+            state.update(id, |v| v.status = Status::LoggedOut)
+        }
         Event::StreamReplaced(_) => state.update(id, |v| v.status = Status::Replaced),
         Event::TemporaryBan(ban) => {
             log::error!("session {id}: temporary ban {ban:?}");
@@ -2377,5 +2469,53 @@ mod tests {
         assert_eq!(mask_phone("6281212344410@s.whatsapp.net"), "+62 812-****-4410");
         assert_eq!(mask_phone("6285200001234:12@s.whatsapp.net"), "+62 852-****-1234");
         assert_eq!(mask_phone("12345"), "+12345");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use whatsapp_rust::wacore::types::events::{Connected, EventHandler, OfflineSyncCompleted};
+
+    /// Every event `on_event` reads a number's state from is one of these;
+    /// what floods in on a first link is not.
+    #[test]
+    fn lifecycle_kinds() {
+        for kind in [EventKind::Connected, EventKind::PairSuccess, EventKind::PairingQrCode, EventKind::LoggedOut, EventKind::Disconnected] {
+            assert!(is_lifecycle(kind), "{kind:?}");
+        }
+        for kind in [EventKind::ContactUpdate, EventKind::Messages, EventKind::Receipt, EventKind::HistorySync] {
+            assert!(!is_lifecycle(kind), "{kind:?}");
+        }
+    }
+
+    /// The bug: `Connected` right after one event per saved contact was the
+    /// newest event on a full mailbox and was dropped. A burst far larger than
+    /// that mailbox ever was must leave the lifecycle one untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connected_survives_a_burst_of_other_events() {
+        let path = std::env::temp_dir().join(format!("warust-lifecycle-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let device = SqliteStore::open(&path.to_string_lossy()).await.expect("store");
+        // Built, never run: nothing connects.
+        let bot = Bot::builder().with_backend(device).build().await.expect("bot");
+        let client = bot.client();
+        let (seen, mut kinds) = unbounded_channel();
+        let (handler, _subscription) = subscribe_lifecycle(&client, move |event, _| {
+            let seen = seen.clone();
+            async move {
+                let _ = seen.send(event.kind());
+            }
+        });
+
+        for count in 0..20_000 {
+            handler.handle_event(Arc::new(Event::OfflineSyncCompleted(OfflineSyncCompleted::builder().count(count).build())));
+        }
+        handler.handle_event(Arc::new(Event::Connected(Connected::builder().build())));
+
+        let first = tokio::time::timeout(Duration::from_secs(10), kinds.recv()).await.expect("no event delivered");
+        assert_eq!(first, Some(EventKind::Connected));
+        assert_eq!(handler.stats().dropped_full, 0);
+        let _ = std::fs::remove_file(&path);
     }
 }

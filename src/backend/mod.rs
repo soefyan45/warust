@@ -84,6 +84,15 @@ pub struct SessionView {
 }
 
 impl SessionView {
+    /// The QR to show at `now` and the whole seconds until it is replaced,
+    /// rounded up; `None` without a code or once its time is over, since the
+    /// phone refuses a code past its deadline.
+    pub fn live_qr(&self, now: Instant) -> Option<(&str, u64)> {
+        let (code, until) = self.qr.as_ref()?;
+        let left = until.checked_duration_since(now).filter(|left| !left.is_zero())?;
+        Some((code, left.as_millis().div_ceil(1000) as u64))
+    }
+
     pub(crate) fn new(id: &str, name: &str) -> Self {
         Self {
             device: registry::Device::default(),
@@ -1453,6 +1462,20 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+    /// A QR is shown only while the phone would still take it (#api).
+    #[test]
+    fn live_qr_follows_the_deadline() {
+        let now = Instant::now();
+        let mut view = SessionView::new("s1", "Nomor 1");
+        assert_eq!(view.live_qr(now), None);
+        view.qr = Some(("2@abc".to_owned(), now + Duration::from_millis(19_200)));
+        // Rounded up: a code is never announced as gone while it still works.
+        assert_eq!(view.live_qr(now), Some(("2@abc", 20)));
+        assert_eq!(view.live_qr(now + Duration::from_millis(19_199)), Some(("2@abc", 1)));
+        assert_eq!(view.live_qr(now + Duration::from_millis(19_200)), None);
+        assert_eq!(view.live_qr(now + Duration::from_secs(60)), None);
+    }
+
     use super::*;
 
     #[test]

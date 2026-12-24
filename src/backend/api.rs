@@ -132,7 +132,7 @@ fn session_json(view: &SessionView, shared_webhook: Option<&str>) -> Value {
         "phone_full": view.own_number,
         "status": status,
         "detail": detail,
-        "has_qr": view.qr.is_some(),
+        "has_qr": view.live_qr(std::time::Instant::now()).is_some(),
         "pair_code": view.pair_code,
         "queue": view.queue,
         "incoming_today": view.incoming_today(),
@@ -220,9 +220,12 @@ async fn create_session(_: Authed, State(context): State<Context>, body: Option<
 async fn get_qr(_: Authed, State(context): State<Context>, Path(id): Path<String>) -> Answer {
     let view = session(&context, &id)?;
     let (status, _) = view.status.code();
+    let qr = view.live_qr(std::time::Instant::now());
     Ok(Json(json!({
         "status": status,
-        "qr": view.qr.as_ref().map(|(qr, _)| qr),
+        "qr": qr.map(|(code, _)| code),
+        // Whole seconds until this code is replaced; null without a code.
+        "qr_expires_in": qr.map(|(_, seconds)| seconds),
         "pair_code": view.pair_code,
     }))
     .into_response())
@@ -934,6 +937,41 @@ mod tests {
         }
         assert!(matches!(sent.try_recv(), Ok(Command::SaveSettings(_))));
         assert_eq!(state.lock().unwrap().sessions.len(), 3);
+    }
+
+    /// A QR is given out with the time it has left, and not at all once that
+    /// time is over or the phone has scanned it.
+    #[tokio::test]
+    async fn qr_carries_its_deadline() {
+        let (commands, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let mut pairing = SessionView::new("s1", "Nomor 1");
+        pairing.status = Status::Pairing;
+        pairing.qr = Some(("2@abc".to_owned(), std::time::Instant::now() + std::time::Duration::from_secs(20)));
+        let mut shared = Shared::default();
+        shared.sessions.push(pairing);
+        let state = Arc::new(Mutex::new(shared));
+        let context = Context { commands, shared: state.clone(), data_dir: std::env::temp_dir() };
+        let read = |context: Context| async move {
+            let response = get_qr(Authed, State(context), Path("s1".to_owned())).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            whatsapp_rust::serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        let shown = read(context.clone()).await;
+        assert_eq!((&shown["status"], &shown["qr"]), (&json!("pairing"), &json!("2@abc")));
+        assert!(matches!(shown["qr_expires_in"].as_u64(), Some(19..=20)), "{shown}");
+        assert_eq!(session_json(&state.lock().unwrap().sessions[0], None)["has_qr"], true);
+
+        // Past its deadline, as when a rotation was missed.
+        state.lock().unwrap().sessions[0].qr = Some(("2@abc".to_owned(), std::time::Instant::now()));
+        let over = read(context.clone()).await;
+        assert_eq!((&over["status"], &over["qr"], &over["qr_expires_in"]), (&json!("pairing"), &Value::Null, &Value::Null));
+        assert_eq!(session_json(&state.lock().unwrap().sessions[0], None)["has_qr"], false);
+
+        // Scanned: `PairSuccess` took the code away.
+        state.lock().unwrap().sessions[0].qr = None;
+        let scanned = read(context).await;
+        assert_eq!((&scanned["qr"], &scanned["qr_expires_in"]), (&Value::Null, &Value::Null));
     }
 
     /// With the backend gone the number is not left in the list.
