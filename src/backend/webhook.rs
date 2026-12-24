@@ -18,6 +18,14 @@ use super::{Command, Updater};
 const BACKOFF: [u64; 5] = [0, 5, 30, 120, 600];
 /// Triggers: the first try and three more, as the design says.
 const RULE_BACKOFF: [u64; 4] = [0, 5, 30, 120];
+/// One try and no log line for what is stale within seconds.
+const ONCE: [u64; 1] = [0];
+
+/// Events that are only worth something right now (`chat.typing`): tried
+/// once, and kept out of the list of deliveries, which they would fill.
+fn fleeting(event: &str) -> bool {
+    event == "chat.typing"
+}
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Deliveries kept for the UI.
 pub const LOG_SIZE: usize = 100;
@@ -123,7 +131,8 @@ pub async fn dispatcher(mut events: UnboundedReceiver<Event>, state: Updater) {
             outcome: Outcome::Pending,
         };
         // Each delivery retries on its own, so one slow endpoint holds up nothing else.
-        tokio::spawn(deliver(state.clone(), delivery, "POST", signature, body, &BACKOFF, None));
+        let backoff: &'static [u64] = if fleeting(event.event) { &ONCE } else { &BACKOFF };
+        tokio::spawn(deliver(state.clone(), delivery, "POST", signature, body, backoff, None));
     }
 }
 
@@ -167,7 +176,10 @@ async fn deliver(
     backoff: &'static [u64],
     mut on_success: Option<Command>,
 ) {
-    state.log_delivery(&delivery);
+    let listed = !fleeting(&delivery.event);
+    if listed {
+        state.log_delivery(&delivery);
+    }
     for wait in backoff {
         tokio::time::sleep(Duration::from_secs(*wait)).await;
         delivery.attempts += 1;
@@ -191,12 +203,18 @@ async fn deliver(
                 true
             }
         };
-        state.log_delivery(&delivery);
+        if listed {
+            state.log_delivery(&delivery);
+        }
         if !again {
             return;
         }
     }
-    log::warn!("webhook {} gave up after {} attempts", delivery.event, delivery.attempts);
+    if listed {
+        log::warn!("webhook {} gave up after {} attempts", delivery.event, delivery.attempts);
+    } else {
+        log::debug!("webhook {} not delivered: {:?}", delivery.event, delivery.outcome);
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +229,61 @@ mod tests {
             "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
         assert!(retryable(503) && retryable(429) && !retryable(404) && !retryable(200));
+    }
+
+    /// `chat.typing` is stale within seconds: an endpoint that fails gets it
+    /// once, it is not listed, and a message event after it is not held up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fleeting_event_is_tried_once_and_holds_up_nothing() {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let (seen_tx, mut seen) = unbounded_channel::<String>();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let seen_tx = seen_tx.clone();
+                async move {
+                    let event = headers.get("x-warust-event").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+                    let typing = event == "chat.typing";
+                    let _ = seen_tx.send(event);
+                    // Slow and failing for typing, fine for the rest.
+                    if typing {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut settings = crate::backend::Settings::default();
+        settings.webhook.url = format!("http://{address}/hook");
+        let shared = Arc::new(Mutex::new(crate::backend::Shared { settings: Arc::new(settings), ..Default::default() }));
+        let (hooks, events) = unbounded_channel();
+        let (commands, _queued) = unbounded_channel();
+        let state = Updater { shared: shared.clone(), ctx: egui::Context::default(), data_dir: std::env::temp_dir(), hooks, commands };
+        tokio::spawn(dispatcher(events, state.clone()));
+
+        assert!(fleeting("chat.typing") && !fleeting("message.received") && !fleeting("message.status"));
+        let started = std::time::Instant::now();
+        state.emit("s1", "chat.typing", json!({ "chat": "628123456789@s.whatsapp.net", "phone": "628123456789", "state": "typing" }));
+        state.emit("s1", "message.received", json!({ "id": "3EB0A1" }));
+        let first = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.unwrap().unwrap();
+        let mut both = [first, second];
+        both.sort();
+        assert_eq!(both, ["chat.typing", "message.received"]);
+        // The message arrived while the typing one was still being answered.
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        // The failed typing event is not sent again (a kept event would be, after 5 s).
+        assert!(tokio::time::timeout(Duration::from_secs(9), seen.recv()).await.is_err());
+        let listed: Vec<String> = shared.lock().unwrap().webhooks.iter().map(|d| d.event.clone()).collect();
+        assert_eq!(listed, ["message.received"]);
     }
 
     /// A matching trigger POSTs the rendered, signed body to a real local

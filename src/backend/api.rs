@@ -63,6 +63,7 @@ fn router(context: Context) -> Router {
         .route("/sessions/{id}/pair-code", post(pair_code))
         .route("/sessions/{id}/logout", post(logout))
         .route("/sessions/{id}/numbers/{phone}", get(check_number))
+        .route("/sessions/{id}/watch", post(watch_chat))
         .route("/sessions/{id}/chats", get(list_chats))
         .route("/sessions/{id}/chats/{jid}/read", post(mark_read))
         .route("/sessions/{id}/chats/{jid}/archive", post(archive_chat))
@@ -614,6 +615,35 @@ async fn get_message(_: Authed, State(context): State<Context>, Path((id, msg_id
         "error": failure,
     }))
     .into_response())
+}
+
+#[derive(Deserialize)]
+struct Watch {
+    to: String,
+    seconds: Option<u64>,
+}
+
+/// Watches a private chat for a while, for an inbox that has it open: the
+/// number shows online and the contact's typing reaches the webhook as
+/// `chat.typing`. Asked again before it runs out, it runs longer; left
+/// alone, it ends and the number goes offline again. Nothing is sent to the
+/// contact, so a chat that never wrote here may be watched too.
+async fn watch_chat(_: Authed, State(context): State<Context>, Path(id): Path<String>, Json(body): Json<Watch>) -> Answer {
+    let view = session(&context, &id)?;
+    let chat = super::watch::private_chat(&to_jid(&body.to)?)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid_to", "`to` must be a number with country code or the JID of a private chat"))?;
+    if view.status != Status::Connected {
+        let (status, _) = view.status.code();
+        return Err(error(StatusCode::CONFLICT, "not_connected", format!("Session is not connected ({status})")));
+    }
+    let seconds = super::watch::seconds(body.seconds);
+    // "Show when I am online" turned off is kept: the number does not come
+    // online for a watch, and WhatsApp then tells nothing of the chat.
+    let share = context.shared.lock().map(|s| s.settings.share_online).unwrap_or(false);
+    if share {
+        send(&context, Command::Watch { id, chat, seconds })?;
+    }
+    Ok(Json(json!({ "status": if share { "watching" } else { "off" }, "seconds": seconds })).into_response())
 }
 
 /// Whether `path` is a file inside `dir`, links and `..` followed.
@@ -1252,6 +1282,52 @@ mod tests {
         let stopped = get_media(Authed, State(context), Path(("s1".to_owned(), "IMG1".to_owned()))).await.unwrap_err();
         assert_eq!(stopped.status(), StatusCode::SERVICE_UNAVAILABLE);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A watch is asked of the backend for a private chat of a connected
+    /// number, for 10 to 300 seconds; nothing else is.
+    #[tokio::test]
+    async fn a_watch_is_passed_on_for_a_private_chat() {
+        let mut connected = SessionView::new("s1", "Nomor 1");
+        connected.status = Status::Connected;
+        let mut shared = Shared::default();
+        shared.sessions.extend([connected, SessionView::new("s2", "Nomor 2")]);
+        let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(shared));
+        let context = Context { commands, shared: state.clone(), data_dir: std::env::temp_dir() };
+        let ask = |session: &str, body: &str| {
+            let body: Watch = whatsapp_rust::serde_json::from_str(body).unwrap();
+            let asked = watch_chat(Authed, State(context.clone()), Path(session.to_owned()), Json(body));
+            async move {
+                let response = asked.await.unwrap_or_else(|e| e);
+                let status = response.status().as_u16();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, whatsapp_rust::serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        assert_eq!(ask("s1", r#"{"to":"+62 812-3456-789"}"#).await, (200, json!({ "status": "watching", "seconds": 60 })));
+        assert!(matches!(sent.try_recv(), Ok(Command::Watch { id, chat, seconds: 60 }) if id == "s1" && chat == "628123456789@s.whatsapp.net"));
+        // A LID as the webhook gave it, with a device part; the time is kept within bounds.
+        assert_eq!(ask("s1", r#"{"to":"111222333444555:2@lid","seconds":3600}"#).await.1["seconds"], 300);
+        assert!(matches!(sent.try_recv(), Ok(Command::Watch { chat, seconds: 300, .. }) if chat == "111222333444555@lid"));
+        assert_eq!(ask("s1", r#"{"to":"628123456789","seconds":1}"#).await.1["seconds"], 10);
+        assert!(matches!(sent.try_recv(), Ok(Command::Watch { seconds: 10, .. })));
+
+        for to in ["120363000000000001@g.us", "status@broadcast", "0812", "x@s.whatsapp.net", "628123456789@evil.example"] {
+            let (status, body) = ask("s1", &json!({ "to": to }).to_string()).await;
+            assert_eq!((status, body["error"]["code"].as_str()), (400, Some("invalid_to")), "{to}");
+        }
+        let (status, body) = ask("s2", r#"{"to":"628123456789"}"#).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (409, Some("not_connected")));
+        let (status, body) = ask("s9", r#"{"to":"628123456789"}"#).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (404, Some("session_not_found")));
+        assert!(sent.try_recv().is_err());
+
+        // "Show when I am online" off: the number is not brought online for it.
+        Arc::make_mut(&mut state.lock().unwrap().settings).share_online = false;
+        assert_eq!(ask("s1", r#"{"to":"628123456789"}"#).await, (200, json!({ "status": "off", "seconds": 60 })));
+        assert!(sent.try_recv().is_err());
     }
 
     /// With the backend gone the number is not left in the list.

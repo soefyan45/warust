@@ -208,6 +208,7 @@ curl -s "${H[@]}" $API/sessions/s1762591234/messages/api-1762591300123456789
 | [`POST /sessions/{id}/logout`](#post-sessionsidlogout) | Unlink a number, keep it in the list |
 | [`PUT /sessions/{id}/webhook`](#put-sessionsidwebhook) | A webhook URL for this number |
 | [`GET /sessions/{id}/numbers/{phone}`](#get-sessionsidnumbersphone) | Does a number use WhatsApp |
+| [`POST /sessions/{id}/watch`](#post-sessionsidwatch) | Watch a private chat for a while: online, and the contact's typing as `chat.typing` |
 | [`GET /sessions/{id}/chats`](#get-sessionsidchats) | Chats |
 | [`POST /sessions/{id}/chats/{jid}/read`](#post-sessionsidchatsjidread) · [`…/archive`](#post-sessionsidchatsjidarchive) | Mark read or unread · archive |
 | [`GET /sessions/{id}/statuses`](#get-sessionsidstatuses) | Status updates of the last 24 hours |
@@ -316,6 +317,35 @@ seconds.
 `on_whatsapp: false` with `jid: null` when it does not. Errors: `not_connected`, `invalid_phone`,
 `check_failed` (502), `check_timeout` (504). Check numbers before writing to them: sending to numbers
 that are not on WhatsApp is a common reason numbers get banned.
+
+#### `POST /sessions/{id}/watch`
+
+For an inbox that has a chat open and wants to show "typing…". Body:
+
+```json
+{"to": "628987654321", "seconds": 60}
+```
+
+`to` is a number with country code or the JID of a private chat (`…@s.whatsapp.net` or `…@lid`, as a
+webhook gave it); `seconds` defaults to 60 and is kept between 10 and 300. Answers
+`200 {"status": "watching", "seconds": 60}`.
+
+WhatsApp only says that a contact is typing to a number that is online and asked for that chat. So
+for those seconds the number shows as **online** and the chat's presence is asked for; what the
+contact does then arrives as the [`chat.typing`](#webhook) webhook. Nothing is sent to the contact,
+so the chat need not have written to this number before.
+
+A watch is a lease. Call again before it runs out (every 30-45 seconds while the chat is open) and it
+runs longer; that sends nothing to WhatsApp. There is no call to stop: left alone the watch ends, and
+once no chat of the number is watched any more the number goes **offline** again, unless a warust
+window is in front or the online time after a human-like send is still running. This matters for
+the phone: while a linked device is online, the phone may not notify of new messages. Each number
+has its own watches; after a reconnect the chats still watched are asked for again.
+
+When "show when I am online" is turned off in warust's settings, the number is not brought online
+for a watch: the answer is `{"status": "off", "seconds": 60}` and no `chat.typing` follows.
+
+Errors: `invalid_to` (400, also for a group, a channel or the status feed), `not_connected` (409).
 
 #### `GET /sessions/{id}/chats`
 
@@ -530,6 +560,7 @@ def valid(secret: str, body: bytes, signature: str) -> bool:
 | `message.edited` | A message was edited | `id`, `chat`, `text` (the new text) |
 | `message.deleted` | A message was deleted for everyone | `id`, `chat` |
 | `message.reaction` | Someone, or this number from the phone, reacted to a message or took a reaction back | `id` (the message reacted to), `chat`, `from`, `from_me`, `emoji` (empty when taken back) |
+| `chat.typing` | The contact of a private chat watched with [`POST …/watch`](#post-sessionsidwatch) started or stopped typing or recording a voice note | `chat`, `phone`, `state` (`typing`, `recording`, `paused`) |
 | `status.received` | A contact posted a status | `id`, `from`, `push_name`, `text`, `timestamp`, `media` |
 | `session.status` | The number connected, disconnected, needs pairing, and so on | `status`, `detail` (as in [`GET /sessions`](#get-sessions)) |
 
@@ -560,6 +591,18 @@ When a send from the API goes out, `message.status` comes with both ids, so you 
 ```
 
 Later receipts (`delivered`, `read`) carry only `id`, `status` and `phone`.
+
+`chat.typing` comes only for a private chat that is being watched (see
+[`POST …/watch`](#post-sessionsidwatch)):
+
+```json
+{"chat": "111222333444555@lid", "phone": "628987654321", "state": "typing"}
+```
+
+It is sent when the state changes, and `typing` or `recording` again at most every 10 seconds while
+the contact goes on; take it as over when nothing came for 25 seconds. A message from the contact
+ends it with `paused`. Unlike the other events it is tried once and not listed among the
+deliveries: a typing notice that arrives minutes late is worth nothing.
 
 ### Triggers
 
@@ -668,6 +711,22 @@ GET /sessions/{id}/numbers/{phone}
   Does {phone} use WhatsApp. Waits up to 15 seconds.
   200 {"number": "628987654321", "on_whatsapp": true, "jid": "628987654321@s.whatsapp.net"}
   (on_whatsapp false and jid null when not). Check before writing to a number.
+
+POST /sessions/{id}/watch
+  Body {"to": "628987654321" (or a private chat's JID, ...@s.whatsapp.net or
+  ...@lid), "seconds": 60}. For an inbox that has this chat open: for that
+  long the number shows as online and warust is told when the contact types,
+  which it passes on as the chat.typing webhook. seconds defaults to 60 and
+  is kept between 10 and 300.
+  200 {"status": "watching", "seconds": 60}. Call it again before it runs out
+  (every 30-45 seconds while the chat is open) to keep watching; there is no
+  call to stop: left alone the watch ends, and when no chat of the number is
+  watched any more the number goes offline again, so the phone notifies as
+  usual. While a number is online its phone may not ring for new messages.
+  "status": "off" when "show when I am online" is turned off for warust: the
+  number then stays offline and no chat.typing follows.
+  Nothing is sent to the contact. Errors: 400 invalid_to (also for a group),
+  409 not_connected.
 
 GET /sessions/{id}/chats?limit=50
   limit defaults to 50, at most 500.
@@ -778,6 +837,12 @@ Events and their data:
 - message.deleted: {"id", "chat"} (deleted for everyone)
 - message.reaction: {"id" (the message reacted to), "chat", "from", "from_me",
   "emoji" (empty when the reaction was taken back)}
+- chat.typing: {"chat", "phone" (as in message.received), "state": "typing" |
+  "recording" | "paused"}. Only for a private chat watched with POST
+  .../watch. Sent when the state changes, and typing or recording again at
+  most every 10 seconds while it goes on; take it as over when nothing came
+  for 25 seconds. A message from the contact ends it with "paused". Tried
+  once: a delivery that fails is not sent again.
 - status.received: {"id", "from", "push_name", "text", "timestamp", "media"}
 - session.status: {"status", "detail"} (as in Session)
 - webhook.test: {"message"}, with "session": "test" (the app's Send test button)

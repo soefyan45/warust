@@ -17,6 +17,7 @@ mod notify;
 mod registry;
 pub mod rules;
 mod session;
+mod watch;
 pub mod settings;
 pub mod store;
 pub mod player;
@@ -431,6 +432,9 @@ pub enum Command {
     /// Fetch a video into the stream cache to play it, without keeping it
     /// with the number's files (#167).
     Stream { id: String, msg_id: String },
+    /// Watch a private chat for an API client (`POST …/watch`): online and
+    /// told of the contact's typing for `seconds`, or that much longer.
+    Watch { id: String, chat: String, seconds: u64 },
     /// Fetch a received file for the REST API into its own cache and answer
     /// with where it is. The API asks only for what is not on disk yet.
     FetchMedia { id: String, msg_id: String, reply: tokio::sync::oneshot::Sender<media::Fetched> },
@@ -1335,6 +1339,11 @@ async fn run(
                         });
                     }
                     None => state.set_number_check(&key, NumberCheck::Failed(crate::i18n::tr("This number is not connected", "Nomor ini tidak tersambung").to_owned())),
+                }
+            }
+            Command::Watch { id, chat, seconds } => {
+                if let Some(r) = running.get(&id) {
+                    r.watch(&id, &chat, seconds, &state);
                 }
             }
             Command::WatchPresence { id, chat } => {

@@ -99,6 +99,22 @@ GET /sessions/{id}/numbers/{phone}
   200 {"number": "628987654321", "on_whatsapp": true, "jid": "628987654321@s.whatsapp.net"}
   (on_whatsapp false and jid null when not). Check before writing to a number.
 
+POST /sessions/{id}/watch
+  Body {"to": "628987654321" (or a private chat's JID, ...@s.whatsapp.net or
+  ...@lid), "seconds": 60}. For an inbox that has this chat open: for that
+  long the number shows as online and warust is told when the contact types,
+  which it passes on as the chat.typing webhook. seconds defaults to 60 and
+  is kept between 10 and 300.
+  200 {"status": "watching", "seconds": 60}. Call it again before it runs out
+  (every 30-45 seconds while the chat is open) to keep watching; there is no
+  call to stop: left alone the watch ends, and when no chat of the number is
+  watched any more the number goes offline again, so the phone notifies as
+  usual. While a number is online its phone may not ring for new messages.
+  "status": "off" when "show when I am online" is turned off for warust: the
+  number then stays offline and no chat.typing follows.
+  Nothing is sent to the contact. Errors: 400 invalid_to (also for a group),
+  409 not_connected.
+
 GET /sessions/{id}/chats?limit=50
   limit defaults to 50, at most 500.
   200 {"chats": [{"jid", "name" (or null), "is_group", "unread", "archived",
@@ -208,6 +224,12 @@ Events and their data:
 - message.deleted: {"id", "chat"} (deleted for everyone)
 - message.reaction: {"id" (the message reacted to), "chat", "from", "from_me",
   "emoji" (empty when the reaction was taken back)}
+- chat.typing: {"chat", "phone" (as in message.received), "state": "typing" |
+  "recording" | "paused"}. Only for a private chat watched with POST
+  .../watch. Sent when the state changes, and typing or recording again at
+  most every 10 seconds while it goes on; take it as over when nothing came
+  for 25 seconds. A message from the contact ends it with "paused". Tried
+  once: a delivery that fails is not sent again.
 - status.received: {"id", "from", "push_name", "text", "timestamp", "media"}
 - session.status: {"status", "detail"} (as in Session)
 - webhook.test: {"message"}, with "session": "test" (the app's Send test button)

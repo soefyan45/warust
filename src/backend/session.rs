@@ -27,6 +27,7 @@ use super::media;
 use crate::i18n::tr;
 use super::registry::Registry;
 use super::store::{self, Book, Delivery, Store};
+use super::watch::{Act, Activity, Watching};
 use super::{Status, Updater};
 
 /// What WhatsApp is told this device is, for the phone's Linked devices list.
@@ -144,6 +145,8 @@ pub struct Running {
     client: Arc<Client>,
     queue: UnboundedSender<Outgoing>,
     avatars: UnboundedSender<String>,
+    /// The chats an API client watches for typing, and why the number is online.
+    watching: Arc<Watching>,
     /// The lifecycle events' own mailbox; dropping it ends the subscription.
     _lifecycle: (Arc<CallbackEventHandler>, Subscription),
     _lock: File,
@@ -205,6 +208,8 @@ struct Flags {
     restored: std::sync::atomic::AtomicBool,
     /// The phone accepted the link: codes still arriving are not shown.
     paired: std::sync::atomic::AtomicBool,
+    /// The chats an API client watches, shared with `Running`.
+    watching: Arc<Watching>,
 }
 
 impl Running {
@@ -292,11 +297,37 @@ impl Running {
         });
     }
 
+    /// Watches a private chat for `seconds` for an API client: the number
+    /// shows online and the chat's presence is asked for, so the contact's
+    /// typing reaches the webhook as `chat.typing`. Asked again while it
+    /// runs, it only runs longer.
+    pub fn watch(&self, id: &str, chat: &str, seconds: u64, state: &Updater) {
+        // Known by the address it was asked by and the one the book has.
+        let asked = store::bare(chat);
+        let chat = state.book(id).map_or_else(|| asked.clone(), |book| book.normalize(chat));
+        let now = Instant::now();
+        let names = if asked == chat { vec![chat.clone()] } else { vec![chat.clone(), asked] };
+        let (acts, start) = self.watching.watch(&chat, names, now + Duration::from_secs(seconds), now, state.online_wanted());
+        self.watching.changed.notify_one();
+        let (id, client, state, watching) = (id.to_owned(), self.client.clone(), state.clone(), self.watching.clone());
+        if start {
+            tokio::spawn(end_watches(id.clone(), client.clone(), state.clone(), watching.clone()));
+        }
+        if !acts.is_empty() {
+            tokio::spawn(async move { carry_out(&id, &client, &state, &watching, acts).await });
+        }
+    }
+
     /// Shows this number as online, or (with `false`) offline, to contacts.
     /// Best effort: before the connection is up it fails, and `Connected`
     /// announces it again. Once "online" is out, the UI is told to ask for
     /// its open chats' presence: asked earlier, WhatsApp would not answer.
     pub fn set_online(&self, id: &str, online: bool, state: &Updater) {
+        // A chat an API client watches keeps this number online; the end of
+        // that watch takes it offline.
+        if !online && self.watching.watching(Instant::now()) {
+            return;
+        }
         let (client, id, state) = (self.client.clone(), id.to_owned(), state.clone());
         tokio::spawn(async move {
             let sent = if online { client.presence().set_available().await } else { client.presence().set_unavailable().await };
@@ -743,12 +774,13 @@ pub async fn start(id: &str, registry: &Registry, state: &Updater, chats: Arc<Mu
 
     // Made before the bot, so its first "connected" can refill the queue.
     let (queue, outgoing) = unbounded_channel();
-    let flags = Arc::new(Flags::default());
+    let watching: Arc<Watching> = Arc::default();
+    let flags = Arc::new(Flags { watching: watching.clone(), ..Flags::default() });
     let events = (state.clone(), id.to_owned(), chats.clone(), queue.clone(), flags);
     let lifecycle = events.clone();
     // Groups whose subject was already asked for, so it is fetched once.
     let asked: Arc<Mutex<HashSet<String>>> = Arc::default();
-    let messages = (state.clone(), id.to_owned(), chats.clone(), asked);
+    let messages = (state.clone(), id.to_owned(), chats.clone(), asked, watching.clone());
     // Sent while pairing: the name and type the phone lists this device under (#82).
     let shown = registry.device(id);
     let bot = Bot::builder()
@@ -775,8 +807,8 @@ pub async fn start(id: &str, registry: &Registry, state: &Updater, chats: Arc<Mu
             }
         })
         .on_message(move |ctx| {
-            let (state, id, chats, asked) = messages.clone();
-            async move { on_message(&state, &id, &chats, &asked, &ctx) }
+            let (state, id, chats, asked, watching) = messages.clone();
+            async move { on_message(&state, &id, &chats, &asked, &watching, &ctx) }
         })
         .build()
         .await;
@@ -791,10 +823,10 @@ pub async fn start(id: &str, registry: &Registry, state: &Updater, chats: Arc<Mu
                 async move { on_event(&state, &id, &chats, &queue, &flags, event, &client).await }
             });
             let handle = bot.spawn();
-            tokio::spawn(send_worker(id.to_owned(), client.clone(), state.clone(), chats, outgoing));
+            tokio::spawn(send_worker(id.to_owned(), client.clone(), state.clone(), chats, outgoing, watching.clone()));
             let (avatars, requests) = unbounded_channel();
             tokio::spawn(super::avatars::worker(client.clone(), state.data_dir.clone(), state.clone(), requests));
-            Some(Running { handle, client, queue, avatars, _lifecycle: (handler, subscription), _lock: lock })
+            Some(Running { handle, client, queue, avatars, watching, _lifecycle: (handler, subscription), _lock: lock })
         }
         Err(e) => {
             state.update(id, |v| v.status = Status::Failed(crate::trf!("Failed to start: {e}", "Gagal memulai: {e}")));
@@ -1265,6 +1297,7 @@ fn on_message(
     id: &str,
     chats: &Arc<Mutex<Store>>,
     asked: &Mutex<HashSet<String>>,
+    watching: &Watching,
     ctx: &MessageContext,
 ) {
     let source = &ctx.info.source;
@@ -1280,6 +1313,10 @@ fn on_message(
     if !source.is_from_me {
         if let Some(book) = state.book(id) {
             state.set_typing(id, &book.normalize(&chat), None);
+            if !source.is_group {
+                let alt = source.sender_alt.as_ref().map(|pn| pn.to_string());
+                tell_typing(state, id, &book, watching, &chat, alt.as_deref(), None);
+            }
         }
     }
     // A pin or unpin (from the phone or the contact) updates the chat's pins;
@@ -1450,13 +1487,20 @@ async fn on_event(
             v.status = Status::Failed(crate::trf!("Pairing code failed: {e:?}", "Kode pairing gagal: {e:?}"));
         }),
         Event::Connected(_) => {
-            if state.online_wanted() {
+            let online = state.online_wanted();
+            if online {
                 // A new connection knows nothing of what was asked on the
                 // last one: the open chats' presence is asked again.
                 match client.presence().set_available().await {
                     Ok(()) => state.presence_ready(),
                     Err(e) => log::debug!("session {id}: presence not sent: {e}"),
                 }
+            }
+            // The same goes for the chats an API client watches.
+            let acts = flags.watching.reconnected(Instant::now(), online);
+            if !acts.is_empty() {
+                let (id, client, state, watching) = (id.to_owned(), client.clone(), state.clone(), flags.watching.clone());
+                tokio::spawn(async move { carry_out(&id, &client, &state, &watching, acts).await });
             }
             fetch_group_names(state, id, chats, client.clone());
             sync_mutes_once(state, id, chats, client.clone());
@@ -1525,6 +1569,15 @@ async fn on_event(
                 }),
             };
             state.set_typing(id, &book.normalize(&chat), typing);
+            if !update.source.is_group {
+                let activity = match update.state {
+                    ChatActivity::Idle => Activity::Paused,
+                    ChatActivity::RecordingAudio => Activity::Recording,
+                    _ => Activity::Typing,
+                };
+                let alt = update.source.sender_alt.as_ref().map(|pn| pn.to_string());
+                tell_typing(state, id, &book, &flags.watching, &chat, alt.as_deref(), Some(activity));
+            }
         }
         Event::IncomingCall(call) => super::call::on_incoming(state, id, client, chats, call),
         Event::MissedCall(missed) => super::call::on_missed(state, id, chats, missed),
@@ -1758,6 +1811,7 @@ async fn send_worker(
     state: Updater,
     chats: Arc<Mutex<Store>>,
     mut outgoing: UnboundedReceiver<Outgoing>,
+    watching: Arc<Watching>,
 ) {
     let mut last: Option<Instant> = None;
     // Online since a human-like send, until this quiet deadline (#208).
@@ -1769,9 +1823,10 @@ async fn send_worker(
                 message = outgoing.recv() => message,
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
                     online_until = None;
-                    // A warust window in front keeps the number online.
-                    if !state.online_wanted() && let Err(e) = client.presence().set_unavailable().await {
-                        log::debug!("session {id}: presence not sent: {e}");
+                    // A warust window in front keeps the number online, and
+                    // so does a chat an API client still watches.
+                    if watching.sending_over(Instant::now(), state.online_wanted()) {
+                        carry_out(&id, &client, &state, &watching, vec![Act::Unavailable]).await;
                     }
                     continue;
                 }
@@ -1814,9 +1869,11 @@ async fn send_worker(
         if message.human
             && state.settings().sending.human
             && let Ok(jid) = message.chat.parse::<Jid>()
-            && act_human(&id, &client, &state, &jid, &message.chat, &message.body, online_until.is_some()).await
+            && act_human(&id, &client, &state, &jid, &message.chat, &message.body, online_until.is_some() || watching.watching(Instant::now())).await
         {
-            online_until = Some(Instant::now() + Duration::from_secs(pick(ONLINE_AFTER_SECS.0, ONLINE_AFTER_SECS.1)));
+            let until = Instant::now() + Duration::from_secs(pick(ONLINE_AFTER_SECS.0, ONLINE_AFTER_SECS.1));
+            watching.sending_until(until);
+            online_until = Some(until);
         }
         let outcome: Result<String, String> = match message.chat.parse::<Jid>() {
             Err(e) => Err(crate::trf!("Invalid JID: {e:?}", "JID tidak valid: {e:?}")),
@@ -1915,6 +1972,73 @@ fn typing_time(chars: usize, speed: u64) -> Duration {
 /// How long reading an incoming text of `chars` characters takes.
 fn reading_time(chars: usize) -> Duration {
     Duration::from_millis((800 + chars as u64 * 40).min(4_000))
+}
+
+/// Sends what a change of the watched chats asks for (`watch::Act`), in
+/// order and one batch at a time per number. Chats are asked for only once
+/// "online" is out: asked earlier, WhatsApp does not answer.
+async fn carry_out(id: &str, client: &Client, state: &Updater, watching: &Watching, acts: Vec<Act>) {
+    let _one = watching.talking.lock().await;
+    for act in acts {
+        match act {
+            Act::Available => match client.presence().set_available().await {
+                Ok(()) => state.presence_ready(),
+                Err(e) => {
+                    log::debug!("session {id}: presence not sent: {e}");
+                    return;
+                }
+            },
+            // Decided a moment ago: a watch or a window may have come since.
+            Act::Unavailable if watching.watching(Instant::now()) || state.online_wanted() => {}
+            Act::Unavailable => {
+                if let Err(e) = client.presence().set_unavailable().await {
+                    log::debug!("session {id}: presence not sent: {e}");
+                }
+                state.clear_presence(Some(id));
+            }
+            Act::Subscribe(chat) => {
+                let Ok(jid) = chat.parse::<Jid>() else { continue };
+                // Under the LID when it is known, as chats are addressed now,
+                // and under the address it was asked by.
+                let lid = chatstate_jid(client, &jid).await;
+                watching.known_as(&chat, &store::bare(&lid.to_string()));
+                let both = if lid == jid { vec![jid] } else { vec![lid, jid] };
+                for jid in both {
+                    if let Err(e) = client.presence().subscribe(jid).await {
+                        log::debug!("session {id}: presence subscribe failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ends the watches of a number as they run out, until none is left.
+async fn end_watches(id: String, client: Arc<Client>, state: Updater, watching: Arc<Watching>) {
+    while let Some(next) = watching.next_end() {
+        tokio::select! {
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next)) => {}
+            // A watch was added: it may end before the one waited for.
+            _ = watching.changed.notified() => continue,
+        }
+        let acts = watching.expire(Instant::now(), state.online_wanted());
+        carry_out(&id, &client, &state, &watching, acts).await;
+    }
+}
+
+/// Tells the webhook what the contact of a watched private chat is doing
+/// (`chat.typing`); `None` for a message from them, which ends their typing.
+fn tell_typing(state: &Updater, id: &str, book: &Book, watching: &Watching, chat: &str, alt: Option<&str>, activity: Option<Activity>) {
+    let (bare, normal, now) = (store::bare(chat), book.normalize(chat), Instant::now());
+    let names = [bare.as_str(), normal.as_str()];
+    let heard = match activity {
+        Some(activity) => watching.heard(&names, activity, now).map(|phone| (activity, phone)),
+        None => watching.message_from(&names, now).map(|phone| (Activity::Paused, phone)),
+    };
+    if let Some((activity, phone)) = heard {
+        let phone = store::chat_phone(Some(book), chat, alt).or(phone);
+        state.emit(id, "chat.typing", json!({ "chat": bare, "phone": phone, "state": activity.code() }));
+    }
 }
 
 /// Where "typing" goes for `jid`: a contact's LID when it is known, since
@@ -2657,6 +2781,58 @@ mod webhook_message_tests {
         assert_eq!(store::chat_phone(Some(&known), "120363000000000001@g.us", None), None);
         assert_eq!(store::phone_of("628123456789:3@s.whatsapp.net").as_deref(), Some("628123456789"));
         assert_eq!(store::phone_of(LID), None);
+    }
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+
+    const PN: &str = "628123456789@s.whatsapp.net";
+    const LID: &str = "111222333444555@lid";
+
+    /// A watched chat's typing goes to the webhook, with the chat as WhatsApp
+    /// addressed it and its number; anything else stays here.
+    #[tokio::test]
+    async fn a_watched_chat_tells_the_webhook() {
+        let (hooks, mut told) = unbounded_channel();
+        let (commands, _commands) = unbounded_channel();
+        let state = Updater { shared: Arc::default(), ctx: egui::Context::default(), data_dir: std::env::temp_dir(), hooks, commands };
+        let mut book = Book::default();
+        book.apply(&store::lid_record(LID, PN));
+        let (watching, now) = (Watching::default(), Instant::now());
+        let mut next = move || told.try_recv().ok().map(|e: super::super::webhook::Event| (e.event, e.session, e.data));
+
+        // Nobody watches: nothing is told.
+        tell_typing(&state, "s1", &book, &watching, LID, None, Some(Activity::Typing));
+        assert!(next().is_none());
+
+        // Watched by number, heard under the LID the book knows it by.
+        watching.watch(PN, vec![PN.to_owned()], now + Duration::from_secs(60), now, false);
+        tell_typing(&state, "s1", &book, &watching, "111222333444555:3@lid", None, Some(Activity::Typing));
+        let (event, session, data) = next().expect("typing is told");
+        assert_eq!((event, session.as_str()), ("chat.typing", "s1"));
+        assert_eq!(data, json!({ "chat": LID, "phone": "628123456789", "state": "typing" }));
+        // Told again right away it is not news; a voice note being recorded is.
+        tell_typing(&state, "s1", &book, &watching, LID, None, Some(Activity::Typing));
+        assert!(next().is_none());
+        tell_typing(&state, "s1", &book, &watching, PN, None, Some(Activity::Recording));
+        assert_eq!(next().unwrap().2, json!({ "chat": PN, "phone": "628123456789", "state": "recording" }));
+        // Their message ends it, once.
+        tell_typing(&state, "s1", &book, &watching, LID, None, None);
+        assert_eq!(next().unwrap().2["state"], "paused");
+        tell_typing(&state, "s1", &book, &watching, LID, None, None);
+        assert!(next().is_none());
+        // Another chat of the same number is not watched.
+        tell_typing(&state, "s1", &book, &watching, "628999000111@s.whatsapp.net", None, Some(Activity::Typing));
+        assert!(next().is_none());
+
+        // A LID the book cannot name: the number comes from the watch.
+        let (unknown, empty) = (Watching::default(), Book::default());
+        unknown.watch(PN, vec![PN.to_owned()], now + Duration::from_secs(60), now, false);
+        unknown.known_as(PN, LID);
+        tell_typing(&state, "s1", &empty, &unknown, LID, None, Some(Activity::Typing));
+        assert_eq!(next().unwrap().2, json!({ "chat": LID, "phone": "628123456789", "state": "typing" }));
     }
 }
 
