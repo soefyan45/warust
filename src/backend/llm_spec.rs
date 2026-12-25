@@ -73,9 +73,13 @@ DELETE /sessions/{id}
   Unlinks and deletes the number with its chats. 202 {"status": "removing"}
 
 GET /sessions/{id}/qr
-  200 {"status", "qr", "pair_code"}. While status is "pairing", "qr" is the QR
-  text to draw and scan (WhatsApp > Linked devices > Link a device); it changes
-  every few seconds. "pair_code" is set after POST .../pair-code.
+  200 {"status", "qr", "qr_expires_in", "pair_code"}. While status is "pairing",
+  "qr" is the QR text to draw and scan (WhatsApp > Linked devices > Link a
+  device) and "qr_expires_in" the whole seconds until it is replaced: read
+  again when it runs out. Both are null without a code to scan: before the
+  first one, once its time is over, and as soon as the phone has scanned it
+  (status stays "pairing" for the few seconds until "connected").
+  "pair_code" is set after POST .../pair-code.
 
 POST /sessions/{id}/pair-code
   Body {"phone": "628123456789"} (the number being linked, with country code).
@@ -94,6 +98,22 @@ GET /sessions/{id}/numbers/{phone}
   Does {phone} use WhatsApp. Waits up to 15 seconds.
   200 {"number": "628987654321", "on_whatsapp": true, "jid": "628987654321@s.whatsapp.net"}
   (on_whatsapp false and jid null when not). Check before writing to a number.
+
+POST /sessions/{id}/watch
+  Body {"to": "628987654321" (or a private chat's JID, ...@s.whatsapp.net or
+  ...@lid), "seconds": 60}. For an inbox that has this chat open: for that
+  long the number shows as online and warust is told when the contact types,
+  which it passes on as the chat.typing webhook. seconds defaults to 60 and
+  is kept between 10 and 300.
+  200 {"status": "watching", "seconds": 60}. Call it again before it runs out
+  (every 30-45 seconds while the chat is open) to keep watching; there is no
+  call to stop: left alone the watch ends, and when no chat of the number is
+  watched any more the number goes offline again, so the phone notifies as
+  usual. While a number is online its phone may not ring for new messages.
+  "status": "off" when "show when I am online" is turned off for warust: the
+  number then stays offline and no chat.typing follows.
+  Nothing is sent to the contact. Errors: 400 invalid_to (also for a group),
+  409 not_connected.
 
 GET /sessions/{id}/chats?limit=50
   limit defaults to 50, at most 500.
@@ -130,6 +150,21 @@ GET /sessions/{id}/messages/{msg_id}
   Once sent, "id" is the WhatsApp id and "local_id" the api-... id; both work.
   status: queued > sent > delivered > read, or failed (reason in "error");
   "received" for an incoming message.
+
+GET /sessions/{id}/messages/{msg_id}/media
+  The file of a message (photo, video, voice note, document, sticker),
+  incoming or written on the phone; msg_id as in message.received and
+  message.sent. 200 with the decrypted file as the body, Content-Type the
+  type the message names (application/octet-stream when it names none; it is
+  the sender's word, not checked) and Content-Length.
+  A file already on disk is served even when the number is not connected.
+  Else warust downloads it first, which needs the number connected and may
+  take a while for a large file; it then keeps the file 3 days for later
+  requests. Requests for the same file share one download.
+  Errors: 404 message_not_found; 404 no_media (text, a location, a deleted
+  message, or nothing to download it with); 409 not_connected; 410 media_gone
+  (WhatsApp no longer keeps it); 413 too_large (over 100 MB); 502
+  download_failed (anything else: ask again later).
 
 POST /sessions/{id}/messages/{msg_id}/forward
   Body {"to": ["628111...", "628222..."], "allow_cold": false, "typing": true},
@@ -173,20 +208,35 @@ Signature: "sha256=" + hex(HMAC-SHA256(webhook secret, raw request body)).
 Compare it in constant time, against the raw body before parsing it.
 
 Events and their data:
-- message.received: {"id", "chat", "from" (sender JID), "push_name", "is_group",
-  "text", "timestamp", "media"}
-- message.status: {"id", "status"} (sent | delivered | read | failed); a send
-  from warust also has "local_id" (the api-... id), "chat", "error"
+- message.received: {"id", "chat", "from" (sender JID), "phone", "push_name",
+  "is_group", "text", "timestamp", "media"}. "chat" and "from" may be a
+  ...@lid address, which holds no phone number: "phone" is the other side's
+  number of a private chat as digits with the country code ("628123456789"),
+  null when warust does not know it yet, and null for a group.
+- message.sent: a message this number wrote on the phone or another linked
+  device; same data as message.received, with "from" this number, "phone"
+  the recipient and "push_name" null. Not sent for a message warust sent
+  itself (API or app): message.status tells of those.
+- message.status: {"id", "status", "phone"} (sent | delivered | read | failed);
+  "phone" as above, for the chat the message is in. A send from warust also
+  has "local_id" (the api-... id), "chat", "error"
 - message.edited: {"id", "chat", "text" (the new text)}
 - message.deleted: {"id", "chat"} (deleted for everyone)
 - message.reaction: {"id" (the message reacted to), "chat", "from", "from_me",
   "emoji" (empty when the reaction was taken back)}
+- chat.typing: {"chat", "phone" (as in message.received), "state": "typing" |
+  "recording" | "paused"}. Only for a private chat watched with POST
+  .../watch. Sent when the state changes, and typing or recording again at
+  most every 10 seconds while it goes on; take it as over when nothing came
+  for 25 seconds. A message from the contact ends it with "paused". Tried
+  once: a delivery that fails is not sent again.
 - status.received: {"id", "from", "push_name", "text", "timestamp", "media"}
 - session.status: {"status", "detail"} (as in Session)
 - webhook.test: {"message"}, with "session": "test" (the app's Send test button)
-media is null for text, else {"kind", "name", "mime", "size"} with kind image |
-video | audio | document | sticker | location; text then starts with a label
-in brackets, such as "[Gambar]", followed by the caption.
+media is null for text, else {"kind", "name", "mime", "size", "width", "height"}
+with kind image | video | audio | document | sticker | location; width and
+height are pixels, null when the sender gave none; text then starts with a
+label in brackets, such as "[Gambar]", followed by the caption.
 "##;
 
 /// [`SPEC`] for this machine: `port` in the base URL, the key left as a placeholder.

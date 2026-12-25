@@ -261,7 +261,7 @@ fn webhook_tab(
                 ui.label(rich(tr("URL must start with http:// or https://", "URL harus diawali http:// atau https://"), 12.0, Weight::Regular, p.red_text));
             }
             ui.label(rich(tr("Events sent", "Event yang dikirim"), 12.0, Weight::Medium, p.text_2));
-            widgets::toggle(ui, &mut draft.webhook.message_received, tr("message.received, status.received, message.edited, message.deleted: incoming messages, statuses, edits and deletes", "message.received, status.received, message.edited, message.deleted: pesan masuk, status, edit, dan pesan dihapus"));
+            widgets::toggle(ui, &mut draft.webhook.message_received, tr("message.received, message.sent, status.received, message.edited, message.deleted: incoming messages, messages written on the phone, statuses, edits and deletes", "message.received, message.sent, status.received, message.edited, message.deleted: pesan masuk, pesan yang ditulis di HP, status, edit, dan pesan dihapus"));
             widgets::toggle(ui, &mut draft.webhook.message_status, tr("message.status: sent, delivered, read, failed", "message.status: terkirim, diterima, dibaca, gagal"));
             widgets::toggle(ui, &mut draft.webhook.session_status, tr("session.status: connected, disconnected, logout, etc.", "session.status: terhubung, terputus, logout, dll."));
             let dirty = form.dirty();

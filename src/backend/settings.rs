@@ -63,7 +63,9 @@ impl Webhook {
 
     pub fn wants(&self, event: &str) -> bool {
         match event {
-            "message.received" | "status.received" | "message.deleted" | "message.edited" | "message.reaction" => self.message_received,
+            "message.received" | "message.sent" | "status.received" | "message.deleted" | "message.edited" | "message.reaction" => {
+                self.message_received
+            }
             "message.status" => self.message_status,
             "session.status" => self.session_status,
             _ => true,
@@ -378,6 +380,10 @@ mod tests {
         assert_eq!(hook.url_for("s1"), Some("https://a.test/hook"));
         assert_eq!(hook.url_for("s2"), Some("https://b.test"));
         assert_eq!(hook.url_for("s3"), Some("https://a.test/hook"));
+        // A message written on the phone follows the switch of incoming ones.
+        assert!(hook.wants("message.sent") && hook.wants("message.received"));
+        hook.message_received = false;
+        assert!(!hook.wants("message.sent") && !hook.wants("message.received") && hook.wants("message.status"));
 
         // Older files without newer fields still load, with defaults.
         let old: Settings = serde_json::from_str(r#"{"api":{"port":9000}}"#).unwrap();

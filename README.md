@@ -180,7 +180,7 @@ curl -s "${H[@]}" -X POST $API/sessions -d '{"name": "Sales"}'
 #    → {"id": "s1762591234", "status": "starting", ...}
 curl -s "${H[@]}" -X POST $API/sessions/s1762591234/pair-code -d '{"phone": "628123456789"}'
 curl -s "${H[@]}" $API/sessions/s1762591234/qr
-#    → {"status": "pairing", "qr": "2@...", "pair_code": "ABCD1234"}
+#    → {"status": "pairing", "qr": "2@...", "qr_expires_in": 20, "pair_code": "ABCD1234"}
 #    Phone: WhatsApp → Linked devices → Link a device → Link with phone number instead
 
 # 2. Wait until "status" is "connected"
@@ -208,12 +208,14 @@ curl -s "${H[@]}" $API/sessions/s1762591234/messages/api-1762591300123456789
 | [`POST /sessions/{id}/logout`](#post-sessionsidlogout) | Unlink a number, keep it in the list |
 | [`PUT /sessions/{id}/webhook`](#put-sessionsidwebhook) | A webhook URL for this number |
 | [`GET /sessions/{id}/numbers/{phone}`](#get-sessionsidnumbersphone) | Does a number use WhatsApp |
+| [`POST /sessions/{id}/watch`](#post-sessionsidwatch) | Watch a private chat for a while: online, and the contact's typing as `chat.typing` |
 | [`GET /sessions/{id}/chats`](#get-sessionsidchats) | Chats |
 | [`POST /sessions/{id}/chats/{jid}/read`](#post-sessionsidchatsjidread) · [`…/archive`](#post-sessionsidchatsjidarchive) | Mark read or unread · archive |
 | [`GET /sessions/{id}/statuses`](#get-sessionsidstatuses) | Status updates of the last 24 hours |
 | [`POST /sessions/{id}/messages/text`](#post-sessionsidmessagestext) | Send a text, or a reply |
 | [`POST /sessions/{id}/messages/media`](#post-sessionsidmessagesmedia) | Send a photo, video, document or sticker |
 | [`GET /sessions/{id}/messages/{msg_id}`](#get-sessionsidmessagesmsg_id) | One message and its delivery status |
+| [`GET /sessions/{id}/messages/{msg_id}/media`](#get-sessionsidmessagesmsg_idmedia) | The file of a message: photo, video, voice note, document, sticker |
 | [`POST /sessions/{id}/messages/{msg_id}/forward`](#post-sessionsidmessagesmsg_idforward) | Forward a message to 1-5 chats |
 | [`POST /sessions/{id}/messages/{msg_id}/pin`](#post-sessionsidmessagesmsg_idpin) | Pin or unpin a message |
 | [`POST /sessions/{id}/messages/{msg_id}/react`](#post-sessionsidmessagesmsg_idreact) | React to a message, or take the reaction back |
@@ -278,9 +280,12 @@ Unlinks the number (when linked) and deletes it with its chats. `202 {"status": 
 
 #### `GET /sessions/{id}/qr`
 
-`200 {"status", "qr", "pair_code"}`. While `status` is `pairing`, `qr` holds the QR text: draw it as a
-QR code and scan it on the phone (**Linked devices → Link a device**). It changes every few seconds,
-so read it again. `pair_code` is set after `POST …/pair-code`.
+`200 {"status", "qr", "qr_expires_in", "pair_code"}`. While `status` is `pairing`, `qr` holds the QR
+text: draw it as a QR code and scan it on the phone (**Linked devices → Link a device**).
+`qr_expires_in` is the whole seconds until that code is replaced, so read again when it runs out.
+Both are `null` when there is nothing to scan: before the first code, once its time is over, and as
+soon as the phone has scanned it (`status` stays `pairing` for the few seconds until `connected`).
+`pair_code` is set after `POST …/pair-code`.
 
 #### `POST /sessions/{id}/pair-code`
 
@@ -312,6 +317,35 @@ seconds.
 `on_whatsapp: false` with `jid: null` when it does not. Errors: `not_connected`, `invalid_phone`,
 `check_failed` (502), `check_timeout` (504). Check numbers before writing to them: sending to numbers
 that are not on WhatsApp is a common reason numbers get banned.
+
+#### `POST /sessions/{id}/watch`
+
+For an inbox that has a chat open and wants to show "typing…". Body:
+
+```json
+{"to": "628987654321", "seconds": 60}
+```
+
+`to` is a number with country code or the JID of a private chat (`…@s.whatsapp.net` or `…@lid`, as a
+webhook gave it); `seconds` defaults to 60 and is kept between 10 and 300. Answers
+`200 {"status": "watching", "seconds": 60}`.
+
+WhatsApp only says that a contact is typing to a number that is online and asked for that chat. So
+for those seconds the number shows as **online** and the chat's presence is asked for; what the
+contact does then arrives as the [`chat.typing`](#webhook) webhook. Nothing is sent to the contact,
+so the chat need not have written to this number before.
+
+A watch is a lease. Call again before it runs out (every 30-45 seconds while the chat is open) and it
+runs longer; that sends nothing to WhatsApp. There is no call to stop: left alone the watch ends, and
+once no chat of the number is watched any more the number goes **offline** again, unless a warust
+window is in front or the online time after a human-like send is still running. This matters for
+the phone: while a linked device is online, the phone may not notify of new messages. Each number
+has its own watches; after a reconnect the chats still watched are asked for again.
+
+When "show when I am online" is turned off in warust's settings, the number is not brought online
+for a watch: the answer is `{"status": "off", "seconds": 60}` and no `chat.typing` follows.
+
+Errors: `invalid_to` (400, also for a group, a channel or the status feed), `not_connected` (409).
 
 #### `GET /sessions/{id}/chats`
 
@@ -385,6 +419,34 @@ Errors: `no_file`, `file_not_found`, `fetch_failed` (502), `too_large` (413), an
 Once sent, `id` is the WhatsApp id and `local_id` the `api-…` one; both keep working. `status`:
 `queued` → `sent` → `delivered` → `read`, or `failed` with the reason in `error`; an incoming
 message is `received`.
+
+#### `GET /sessions/{id}/messages/{msg_id}/media`
+
+The file of a message (photo, video, voice note, document or sticker), incoming or written on the
+phone. `{msg_id}` is the id `message.received` and `message.sent` carry. Answers `200` with the
+decrypted file as the body, `Content-Length`, and as `Content-Type` the type the message names
+(`application/octet-stream` when it names none). That type is the sender's word and is not checked
+against the content, so do not let a browser decide what to do with the file from it.
+
+```bash
+curl -s "${H[@]}" -o photo.jpg $API/sessions/s1762591234/messages/3EB0A1B2C3D4/media
+```
+
+A file that is already on disk (downloaded in the app, or fetched for an earlier request) is served
+at once, also while the number is not connected. Otherwise warust downloads it from WhatsApp first:
+that needs the number connected and can take a while for a large file. Requests for the same file
+share one download, and at most two downloads run at a time. A file fetched this way is kept for
+3 days in `fetched/` in the data folder and then removed; asking again downloads it again, for as
+long as WhatsApp keeps it. Files downloaded in the app are never removed by this.
+
+| Status | `code` | When |
+|---|---|---|
+| `404` | `message_not_found` | This number has no message with that id |
+| `404` | `no_media` | Text, a location, a message deleted for everyone, or nothing to download the file with |
+| `409` | `not_connected` | The file must be downloaded and the number is not connected |
+| `410` | `media_gone` | WhatsApp no longer keeps the file |
+| `413` | `too_large` | The file is over 100 MB |
+| `502` | `download_failed` | The download failed for another reason; ask again later |
 
 #### `POST /sessions/{id}/messages/{msg_id}/forward`
 
@@ -492,33 +554,55 @@ def valid(secret: str, body: bytes, signature: str) -> bool:
 
 | Event | When | `data` |
 |---|---|---|
-| `message.received` | A message came in | `id`, `chat`, `from` (sender JID), `push_name`, `is_group`, `text`, `timestamp`, `media` |
-| `message.status` | A message from this number was sent, delivered, read, or failed | `id`, `status`; for sends from warust also `local_id`, `chat`, `error` |
+| `message.received` | A message came in | `id`, `chat`, `from` (sender JID), `phone`, `push_name`, `is_group`, `text`, `timestamp`, `media` |
+| `message.sent` | This number wrote a message on the phone or another linked device (not through warust: those have `message.status`) | as `message.received`: `from` is this number, `phone` the recipient, `push_name` is `null` |
+| `message.status` | A message from this number was sent, delivered, read, or failed | `id`, `status`, `phone`; for sends from warust also `local_id`, `chat`, `error` |
 | `message.edited` | A message was edited | `id`, `chat`, `text` (the new text) |
 | `message.deleted` | A message was deleted for everyone | `id`, `chat` |
 | `message.reaction` | Someone, or this number from the phone, reacted to a message or took a reaction back | `id` (the message reacted to), `chat`, `from`, `from_me`, `emoji` (empty when taken back) |
+| `chat.typing` | The contact of a private chat watched with [`POST …/watch`](#post-sessionsidwatch) started or stopped typing or recording a voice note | `chat`, `phone`, `state` (`typing`, `recording`, `paused`) |
 | `status.received` | A contact posted a status | `id`, `from`, `push_name`, `text`, `timestamp`, `media` |
 | `session.status` | The number connected, disconnected, needs pairing, and so on | `status`, `detail` (as in [`GET /sessions`](#get-sessions)) |
 
-`media` is `null` for text, else `{"kind", "name", "mime", "size"}` with `kind` `image`, `video`,
-`audio` (also voice notes), `document`, `sticker` or `location`; `text` then starts with a label in
+`media` is `null` for text, else `{"kind", "name", "mime", "size", "width", "height"}` with `kind`
+`image`, `video`, `audio` (also voice notes), `document`, `sticker` or `location`. `width` and `height`
+are pixels, `null` when the sender gave none. `text` then starts with a label in
 brackets, such as `[Gambar]`, followed by the caption. Example `data` of
 `message.received`:
 
 ```json
 {"id": "3EB0A1B2C3D4", "chat": "628987654321@s.whatsapp.net", "from": "628987654321@s.whatsapp.net",
- "push_name": "Budi", "is_group": false, "text": "Mau pesan 2", "timestamp": 1762591300, "media": null}
+ "phone": "628987654321", "push_name": "Budi", "is_group": false, "text": "Mau pesan 2",
+ "timestamp": 1762591300, "media": null}
 ```
+
+WhatsApp addresses many private chats by a `…@lid` id, which holds no phone number, so `chat` and
+`from` may look like `111222333444555@lid`. `phone` is the number of the other side of a private
+chat, as digits with the country code. It is `null` when warust does not know the number behind a
+LID yet, and `null` for a group. `message.sent` and `message.status` carry it the same way, for the
+chat the message is in.
 
 When a send from the API goes out, `message.status` comes with both ids, so you can match it to the
 `api-…` id the API returned:
 
 ```json
 {"id": "3EB0C1D2E3F4", "local_id": "api-1762591300123456789", "chat": "628987654321@s.whatsapp.net",
- "status": "sent", "error": null}
+ "phone": "628987654321", "status": "sent", "error": null}
 ```
 
-Later receipts (`delivered`, `read`) carry only `id` and `status`.
+Later receipts (`delivered`, `read`) carry only `id`, `status` and `phone`.
+
+`chat.typing` comes only for a private chat that is being watched (see
+[`POST …/watch`](#post-sessionsidwatch)):
+
+```json
+{"chat": "111222333444555@lid", "phone": "628987654321", "state": "typing"}
+```
+
+It is sent when the state changes, and `typing` or `recording` again at most every 10 seconds while
+the contact goes on; take it as over when nothing came for 25 seconds. A message from the contact
+ends it with `paused`. Unlike the other events it is tried once and not listed among the
+deliveries: a typing notice that arrives minutes late is worth nothing.
 
 ### Triggers
 
@@ -602,9 +686,13 @@ DELETE /sessions/{id}
   Unlinks and deletes the number with its chats. 202 {"status": "removing"}
 
 GET /sessions/{id}/qr
-  200 {"status", "qr", "pair_code"}. While status is "pairing", "qr" is the QR
-  text to draw and scan (WhatsApp > Linked devices > Link a device); it changes
-  every few seconds. "pair_code" is set after POST .../pair-code.
+  200 {"status", "qr", "qr_expires_in", "pair_code"}. While status is "pairing",
+  "qr" is the QR text to draw and scan (WhatsApp > Linked devices > Link a
+  device) and "qr_expires_in" the whole seconds until it is replaced: read
+  again when it runs out. Both are null without a code to scan: before the
+  first one, once its time is over, and as soon as the phone has scanned it
+  (status stays "pairing" for the few seconds until "connected").
+  "pair_code" is set after POST .../pair-code.
 
 POST /sessions/{id}/pair-code
   Body {"phone": "628123456789"} (the number being linked, with country code).
@@ -623,6 +711,22 @@ GET /sessions/{id}/numbers/{phone}
   Does {phone} use WhatsApp. Waits up to 15 seconds.
   200 {"number": "628987654321", "on_whatsapp": true, "jid": "628987654321@s.whatsapp.net"}
   (on_whatsapp false and jid null when not). Check before writing to a number.
+
+POST /sessions/{id}/watch
+  Body {"to": "628987654321" (or a private chat's JID, ...@s.whatsapp.net or
+  ...@lid), "seconds": 60}. For an inbox that has this chat open: for that
+  long the number shows as online and warust is told when the contact types,
+  which it passes on as the chat.typing webhook. seconds defaults to 60 and
+  is kept between 10 and 300.
+  200 {"status": "watching", "seconds": 60}. Call it again before it runs out
+  (every 30-45 seconds while the chat is open) to keep watching; there is no
+  call to stop: left alone the watch ends, and when no chat of the number is
+  watched any more the number goes offline again, so the phone notifies as
+  usual. While a number is online its phone may not ring for new messages.
+  "status": "off" when "show when I am online" is turned off for warust: the
+  number then stays offline and no chat.typing follows.
+  Nothing is sent to the contact. Errors: 400 invalid_to (also for a group),
+  409 not_connected.
 
 GET /sessions/{id}/chats?limit=50
   limit defaults to 50, at most 500.
@@ -659,6 +763,21 @@ GET /sessions/{id}/messages/{msg_id}
   Once sent, "id" is the WhatsApp id and "local_id" the api-... id; both work.
   status: queued > sent > delivered > read, or failed (reason in "error");
   "received" for an incoming message.
+
+GET /sessions/{id}/messages/{msg_id}/media
+  The file of a message (photo, video, voice note, document, sticker),
+  incoming or written on the phone; msg_id as in message.received and
+  message.sent. 200 with the decrypted file as the body, Content-Type the
+  type the message names (application/octet-stream when it names none; it is
+  the sender's word, not checked) and Content-Length.
+  A file already on disk is served even when the number is not connected.
+  Else warust downloads it first, which needs the number connected and may
+  take a while for a large file; it then keeps the file 3 days for later
+  requests. Requests for the same file share one download.
+  Errors: 404 message_not_found; 404 no_media (text, a location, a deleted
+  message, or nothing to download it with); 409 not_connected; 410 media_gone
+  (WhatsApp no longer keeps it); 413 too_large (over 100 MB); 502
+  download_failed (anything else: ask again later).
 
 POST /sessions/{id}/messages/{msg_id}/forward
   Body {"to": ["628111...", "628222..."], "allow_cold": false, "typing": true},
@@ -702,20 +821,35 @@ Signature: "sha256=" + hex(HMAC-SHA256(webhook secret, raw request body)).
 Compare it in constant time, against the raw body before parsing it.
 
 Events and their data:
-- message.received: {"id", "chat", "from" (sender JID), "push_name", "is_group",
-  "text", "timestamp", "media"}
-- message.status: {"id", "status"} (sent | delivered | read | failed); a send
-  from warust also has "local_id" (the api-... id), "chat", "error"
+- message.received: {"id", "chat", "from" (sender JID), "phone", "push_name",
+  "is_group", "text", "timestamp", "media"}. "chat" and "from" may be a
+  ...@lid address, which holds no phone number: "phone" is the other side's
+  number of a private chat as digits with the country code ("628123456789"),
+  null when warust does not know it yet, and null for a group.
+- message.sent: a message this number wrote on the phone or another linked
+  device; same data as message.received, with "from" this number, "phone"
+  the recipient and "push_name" null. Not sent for a message warust sent
+  itself (API or app): message.status tells of those.
+- message.status: {"id", "status", "phone"} (sent | delivered | read | failed);
+  "phone" as above, for the chat the message is in. A send from warust also
+  has "local_id" (the api-... id), "chat", "error"
 - message.edited: {"id", "chat", "text" (the new text)}
 - message.deleted: {"id", "chat"} (deleted for everyone)
 - message.reaction: {"id" (the message reacted to), "chat", "from", "from_me",
   "emoji" (empty when the reaction was taken back)}
+- chat.typing: {"chat", "phone" (as in message.received), "state": "typing" |
+  "recording" | "paused"}. Only for a private chat watched with POST
+  .../watch. Sent when the state changes, and typing or recording again at
+  most every 10 seconds while it goes on; take it as over when nothing came
+  for 25 seconds. A message from the contact ends it with "paused". Tried
+  once: a delivery that fails is not sent again.
 - status.received: {"id", "from", "push_name", "text", "timestamp", "media"}
 - session.status: {"status", "detail"} (as in Session)
 - webhook.test: {"message"}, with "session": "test" (the app's Send test button)
-media is null for text, else {"kind", "name", "mime", "size"} with kind image |
-video | audio | document | sticker | location; text then starts with a label
-in brackets, such as "[Gambar]", followed by the caption.
+media is null for text, else {"kind", "name", "mime", "size", "width", "height"}
+with kind image | video | audio | document | sticker | location; width and
+height are pixels, null when the sender gave none; text then starts with a
+label in brackets, such as "[Gambar]", followed by the caption.
 ```
 
 > [!WARNING]
