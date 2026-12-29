@@ -2501,6 +2501,8 @@ enum MsgAction {
     ReplyPrivately,
     /// Keep a copy of the downloaded photo, video or file (#167).
     Save,
+    /// Show the downloaded file in its folder, without opening it (#220).
+    ShowInFolder,
     /// React with this emoji, or (empty) take our reaction back (#212).
     React(String),
     /// Copy the part of the text that was selected when the menu opened (#11).
@@ -3159,6 +3161,11 @@ fn on_message_event(event: MsgEvent, state: &mut State, session: &SessionView, c
             state.delete_ask = Some(DeleteAsk { session: session.id.clone(), chat: chat.jid.clone(), msg_id, everyone });
         }
         MsgEvent::Menu(MsgAction::Retry, msg_id) => commands.push(Command::Retry { id: session.id.clone(), msg_id }),
+        MsgEvent::Menu(MsgAction::ShowInFolder, msg_id) => {
+            if let Some(file) = chat.messages.iter().find(|m| m.id == msg_id).and_then(|m| m.media.as_ref()?.file.clone()) {
+                crate::platform::show_in_folder(file);
+            }
+        }
         MsgEvent::Menu(MsgAction::Save, msg_id) => {
             let Some(media) = chat.messages.iter().find(|m| m.id == msg_id).and_then(|m| m.media.as_ref()) else { return };
             if let Some(file) = media.file.clone().or_else(|| streamed(&msg_id)) {
@@ -3381,6 +3388,9 @@ fn message_menu(ui: &mut Ui, m: &ChatMsg, pinned: bool, group: bool) -> Option<M
     }
     if m.media.as_ref().is_some_and(|media| media.file.is_some() || streamed(&m.id).is_some()) && ui.button(tr("Save…", "Simpan…")).clicked() {
         action = Some(MsgAction::Save);
+    }
+    if m.media.as_ref().is_some_and(|media| media.file.is_some()) && ui.button(tr("Show in folder", "Tampilkan di folder")).clicked() {
+        action = Some(MsgAction::ShowInFolder);
     }
     // Text only for now; media forwarding is stage 2.
     // Text, or a file once it is downloaded (#6 stage 2).

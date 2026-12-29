@@ -68,6 +68,60 @@ pub fn open(target: impl AsRef<OsStr>) {
     }
 }
 
+/// Shows a file in the file manager, selected, without opening the file (#220).
+/// Falls back to its folder when the file manager cannot select. Off the UI
+/// thread: the call waits for the file manager to answer.
+pub fn show_in_folder(file: PathBuf) {
+    std::thread::spawn(move || {
+        let shown = file.exists() && select_in_folder(&file);
+        if let Some(folder) = file.parent().filter(|_| !shown) {
+            open(folder);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn select_in_folder(file: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    // Explorer parses its own command line: only the path is quoted, and it
+    // does not take the `\\?\` form that `canonicalize` gives.
+    let path = file.to_string_lossy();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    command("explorer").raw_arg(format!("/select,\"{path}\"")).spawn().is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn select_in_folder(file: &Path) -> bool {
+    command("open").arg("-R").arg(file).status().is_ok_and(|s| s.success())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn select_in_folder(file: &Path) -> bool {
+    command("dbus-send")
+        .args(["--session", "--print-reply", "--reply-timeout=5000", "--dest=org.freedesktop.FileManager1"])
+        .args(["/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"])
+        .args([format!("array:string:{}", file_uri(file)), "string:".to_owned()])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A `file://` URI with every reserved byte escaped; a bare comma would also
+/// end the item in `dbus-send`'s array syntax.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn file_uri(file: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = "file://".to_owned();
+    for &b in file.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
 /// Opens an http(s) link in the default browser. The link is never passed
 /// through a shell (`cmd` would read `&` in a URL as a second command).
 pub fn open_url(url: &str) {
@@ -305,6 +359,12 @@ pub fn applescript_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn file_uri_escapes_what_dbus_send_would_split() {
+        assert_eq!(file_uri(Path::new("/a b/x,1 (é).zip")), "file:///a%20b/x%2C1%20%28%C3%A9%29.zip");
+    }
 
     #[test]
     fn helpers() {
