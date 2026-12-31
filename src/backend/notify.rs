@@ -218,7 +218,8 @@ fn play_sound() {
         c.args(["-i", "message-new-instant", "-d", "warust"]);
         c
     };
-    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let _ = crate::platform::start(command);
 }
 
 /// Runs `notify-send` and waits (on this thread) for a click.

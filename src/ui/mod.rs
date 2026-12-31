@@ -1843,6 +1843,7 @@ impl eframe::App for App {
         if self.hidden {
             return;
         }
+        widgets::trim_pictures(ui.ctx());
         let snapshot = self.backend.snapshot();
         self.sessions = snapshot.sessions;
         // The main number first in every list (#138).
