@@ -178,6 +178,28 @@ fn normalize_with(lids: &HashMap<String, String>, jid: &str) -> String {
     bare
 }
 
+/// The phone number in a JID, as digits with the country code; none for a
+/// LID, a group or anything else that is not a number.
+pub fn phone_of(jid: &str) -> Option<String> {
+    let (user, server) = jid.split_once('@')?;
+    let user = user.split(':').next().unwrap_or(user);
+    (server == "s.whatsapp.net" && !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit())).then(|| user.to_owned())
+}
+
+/// The number of the other side of a private chat, for a webhook: the chat's
+/// own JID when it is a number; for a LID, `alt` (the number a message or
+/// receipt of that chat came with) or the number `book` knows it by. Never a
+/// LID's digits, and none for a group, a channel or the status feed.
+pub fn chat_phone(book: Option<&Book>, chat: &str, alt: Option<&str>) -> Option<String> {
+    if let Some(phone) = phone_of(chat) {
+        return Some(phone);
+    }
+    if !bare(chat).ends_with("@lid") {
+        return None;
+    }
+    alt.and_then(phone_of).or_else(|| book.and_then(|b| phone_of(&b.normalize(chat))))
+}
+
 /// The message a reply quotes.
 #[derive(Clone, Debug)]
 pub struct Quote {
@@ -470,6 +492,12 @@ impl Book {
         normalize_with(&self.lid_to_pn, jid)
     }
 
+    /// Whether `chat` already has the message `id`.
+    pub fn holds(&self, chat: &str, id: &str) -> bool {
+        let chat = self.normalize(chat);
+        self.chats.iter().find(|c| c.jid == chat).is_some_and(|c| c.messages.iter().rev().any(|m| m.id == id))
+    }
+
     /// Phone contacts with a name (JID, name), by name: what a contact card
     /// can be made of.
     pub fn contacts(&self) -> Vec<(String, String)> {
@@ -657,7 +685,7 @@ impl Book {
         }
     }
 
-    fn apply(&mut self, record: &Value) {
+    pub(super) fn apply(&mut self, record: &Value) {
         let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
         match record.get("t").and_then(Value::as_str) {
             Some("lid") => {
