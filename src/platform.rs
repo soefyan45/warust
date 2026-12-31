@@ -52,6 +52,25 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// Run first in `main`: gives freed blocks over 1 MB straight back to the
+/// system. glibc raises that limit by itself once big blocks are freed, and
+/// then every thread that decoded a picture keeps up to 64 MB for later (#222).
+pub fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::ffi::c_int;
+        unsafe extern "C" {
+            fn mallopt(param: c_int, value: c_int) -> c_int;
+        }
+        const M_MMAP_THRESHOLD: c_int = -3;
+        // SAFETY: glibc's own function with its documented arguments, called
+        // before any other thread starts.
+        if unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) } == 0 {
+            log::warn!("cannot set the malloc threshold");
+        }
+    }
+}
+
 /// The command that opens a file or link in its default app, outside Windows.
 const OPENER: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
 
