@@ -355,11 +355,13 @@ fn decode_frames(
             loop {
                 if gone() {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return;
                 }
                 if unseen() {
                     stop();
                     let _ = child.kill();
+                    let _ = child.wait();
                     return;
                 }
                 let (now, running) = clock(audio, audio_id, wall);

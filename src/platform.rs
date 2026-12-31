@@ -52,18 +52,26 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// The command that opens a file or link in its default app, outside Windows.
+const OPENER: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+
+/// Starts `command` and leaves it running. A thread waits for its end: a
+/// child nobody waits for stays behind as a zombie until warust quits (#222).
+pub fn start(mut command: Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    std::thread::Builder::new().name("wait-child".into()).spawn(move || child.wait()).map(drop)
+}
+
 /// Opens a file, folder or URL in the desktop's default app.
 pub fn open(target: impl AsRef<OsStr>) {
     let target = target.as_ref();
-    let spawned = if cfg!(windows) {
+    let mut opener = command(if cfg!(windows) { "cmd" } else { OPENER });
+    if cfg!(windows) {
         // `start` treats its first quoted argument as the window title.
-        command("cmd").args([OsStr::new("/C"), OsStr::new("start"), OsStr::new(""), target]).spawn()
-    } else if cfg!(target_os = "macos") {
-        command("open").arg(target).spawn()
-    } else {
-        command("xdg-open").arg(target).spawn()
-    };
-    if let Err(e) = spawned {
+        opener.args(["/C", "start", ""]);
+    }
+    opener.arg(target);
+    if let Err(e) = start(opener) {
         log::warn!("cannot open {}: {e}", target.to_string_lossy());
     }
 }
@@ -129,14 +137,12 @@ pub fn open_url(url: &str) {
     if !(lower.starts_with("https://") || lower.starts_with("http://")) || url.chars().any(char::is_control) {
         return;
     }
-    let spawned = if cfg!(windows) {
-        command("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn()
-    } else if cfg!(target_os = "macos") {
-        command("open").arg(url).spawn()
-    } else {
-        command("xdg-open").arg(url).spawn()
-    };
-    if let Err(e) = spawned {
+    let mut opener = command(if cfg!(windows) { "rundll32" } else { OPENER });
+    if cfg!(windows) {
+        opener.arg("url.dll,FileProtocolHandler");
+    }
+    opener.arg(url);
+    if let Err(e) = start(opener) {
         log::warn!("cannot open link: {e}");
     }
 }
@@ -359,6 +365,22 @@ pub fn applescript_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_started_command_leaves_no_zombie() {
+        let mark = std::env::temp_dir().join(format!("warust-start-{}", std::process::id()));
+        let mut shell = command("sh");
+        shell.args(["-c", "echo $$ > \"$0\""]).arg(&mark);
+        start(shell).expect("starts");
+        let ended = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // The entry in /proc goes only once the child has been waited for.
+            std::fs::read_to_string(&mark).ok().and_then(|pid| pid.trim().parse::<u32>().ok()).is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+        });
+        let _ = std::fs::remove_file(&mark);
+        assert!(ended);
+    }
 
     #[cfg(not(any(windows, target_os = "macos")))]
     #[test]

@@ -1,7 +1,7 @@
 //! Small painted widgets shared by the screens, matching the Pego components
 //! (`D/*` dark, `M/*` light).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -551,9 +551,20 @@ pub fn paint_avatar(ui: &Ui, rect: Rect, initials: &str, picture: Option<&Path>,
     );
 }
 
-/// The pictures handed to egui's image loader, by URI.
-fn loaded_pictures() -> &'static Mutex<HashSet<String>> {
-    static LOADED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// What loaded pictures may take, counting their files, pixels and textures (#222).
+const PICTURE_MEMORY: usize = 256 << 20;
+
+/// The pictures handed to egui's image loader.
+#[derive(Default)]
+struct Loaded {
+    /// Counts the drawn frames.
+    frame: u64,
+    /// The frame each picture was last wanted in, by URI.
+    wanted: HashMap<String, u64>,
+}
+
+fn loaded_pictures() -> &'static Mutex<Loaded> {
+    static LOADED: OnceLock<Mutex<Loaded>> = OnceLock::new();
     LOADED.get_or_init(Default::default)
 }
 
@@ -570,11 +581,12 @@ pub const SHRUNK: egui::TextureOptions = egui::TextureOptions { mipmap_mode: Som
 pub fn picture_uri(ctx: &egui::Context, path: &Path) -> Option<String> {
     let uri = picture_key(path);
     let mut loaded = loaded_pictures().lock().ok()?;
-    if !loaded.contains(&uri) {
+    if !loaded.wanted.contains_key(&uri) {
         let bytes = std::fs::read(path).ok()?;
         ctx.include_bytes(uri.clone(), bytes);
-        loaded.insert(uri.clone());
     }
+    let frame = loaded.frame;
+    loaded.wanted.insert(uri.clone(), frame);
     Some(uri)
 }
 
@@ -582,9 +594,49 @@ pub fn picture_uri(ctx: &egui::Context, path: &Path) -> Option<String> {
 /// when it is next wanted.
 pub fn forget_picture(ctx: &egui::Context, path: &Path) {
     let uri = picture_key(path);
-    if loaded_pictures().lock().is_ok_and(|mut loaded| loaded.remove(&uri)) {
-        ctx.forget_image(&uri);
+    if loaded_pictures().lock().is_ok_and(|mut loaded| loaded.wanted.remove(&uri).is_some()) {
+        forget_uri(ctx, &uri);
     }
+}
+
+fn forget_uri(ctx: &egui::Context, uri: &str) {
+    ctx.forget_image(uri);
+    // egui keeps the texture of a WebP under its first frame's URI.
+    ctx.forget_image(&format!("{uri}#0"));
+}
+
+/// Run once per frame, before anything is drawn: when the loaded pictures take
+/// more than `PICTURE_MEMORY`, lets go of those off screen the longest (#222).
+/// Pictures drawn in the last frame stay, however large.
+pub fn trim_pictures(ctx: &egui::Context) {
+    trim_pictures_to(ctx, PICTURE_MEMORY);
+}
+
+fn trim_pictures_to(ctx: &egui::Context, limit: usize) {
+    let Ok(mut loaded) = loaded_pictures().lock() else { return };
+    let last = loaded.frame;
+    loaded.frame += 1;
+    if picture_bytes(ctx) <= limit {
+        return;
+    }
+    let mut unseen: Vec<(u64, String)> = loaded.wanted.iter().filter(|(_, at)| **at < last).map(|(uri, at)| (*at, uri.clone())).collect();
+    unseen.sort_unstable();
+    for (_, uri) in unseen {
+        loaded.wanted.remove(&uri);
+        forget_uri(ctx, &uri);
+        if picture_bytes(ctx) <= limit {
+            break;
+        }
+    }
+}
+
+/// What egui's loaders hold now: files, decoded pixels and textures.
+fn picture_bytes(ctx: &egui::Context) -> usize {
+    let loaders = ctx.loaders();
+    let files: usize = loaders.bytes.lock().iter().map(|l| l.byte_size()).sum();
+    let pixels: usize = loaders.image.lock().iter().map(|l| l.byte_size()).sum();
+    let textures: usize = loaders.texture.lock().iter().map(|l| l.byte_size()).sum();
+    files + pixels + textures
 }
 
 /// A picture file's size in pixels, read from its header once and remembered.
@@ -862,6 +914,52 @@ pub fn paint_wallpaper_preview(ui: &Ui, rect: Rect, wall: &Wallpaper) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 8.0, wall.background);
     egui::Image::from_bytes(wall.uri, wall.bytes).corner_radius(8).fit_to_exact_size(rect.size()).paint_at(ui, rect);
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    /// Draws `file` until its texture is there.
+    fn show(ctx: &egui::Context, file: &Path) {
+        for _ in 0..200 {
+            let mut ready = false;
+            ctx.run_ui(Default::default(), |ui| {
+                trim_pictures_to(ui.ctx(), 5 << 20);
+                let image = egui::Image::from_uri(picture_uri(ui.ctx(), file).expect("reads"));
+                ready = matches!(image.load_for_size(ui.ctx(), vec2(10.0, 10.0)), Ok(egui::load::TexturePoll::Ready { .. }));
+            })
+            .textures_delta
+            .clear();
+            if ready {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{} never loaded", file.display());
+    }
+
+    #[test]
+    fn pictures_off_screen_are_let_go() {
+        let dir = std::env::temp_dir().join(format!("warust-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("creates");
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        // 1 MB of pixels each, held twice: decoded, and as a texture.
+        let files: Vec<PathBuf> = (0..12).map(|i| dir.join(format!("{i}.{}", if i % 2 == 0 { "png" } else { "webp" }))).collect();
+        for file in &files {
+            image::RgbaImage::new(512, 512).save(file).expect("writes");
+            show(&ctx, file);
+            // One picture over the limit at most: the one just drawn.
+            assert!(picture_bytes(&ctx) <= 8 << 20, "{} bytes", picture_bytes(&ctx));
+        }
+        // The first one is long gone, and comes back when it is wanted.
+        show(&ctx, &files[0]);
+        // Nothing fits: all but the picture drawn last go, WebP textures too.
+        trim_pictures_to(&ctx, 0);
+        assert!(picture_bytes(&ctx) <= 3 << 20, "{} bytes", picture_bytes(&ctx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
